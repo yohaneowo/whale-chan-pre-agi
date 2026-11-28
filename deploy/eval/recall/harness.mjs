@@ -421,6 +421,18 @@ export async function buildWorld(deps, spec, { root } = {}) {
 // 只有「把它们接起来」的几行是照抄的。guardMirror() 会检查 index.mjs 里那几行还在。
 export function guardMirror(socialDir) {
 	const source = readFileSync(join(socialDir, 'index.mjs'), 'utf8');
+	// 第 2 轮审查以后（统一的隐私关卡 privacy-gate.mjs）：记忆、人物卡、想起旧话都由 runtime 自己的出口函式过关卡。
+	if (source.includes("from './privacy-gate.mjs'"))
+		return [
+			"scope === GROUP_SCOPE || scope.startsWith('owner-')",
+			'const recall = this.recallFor(',
+			'? this.recallMemories(scope, recall, query)',
+			'this.relatedLines(agent, recall.where ? source : undefined)',
+			'recall.plan.recall ? this.recentSpeakers(source) : []',
+			'notes = this.cardsText(people, recall, (count) => (cards = count));',
+			"where: kind === GROUP_SCOPE ? '群聊' + (from ? ' ' + from : '') : '私讯'",
+			'this.recallNote(recall, memories.length > 0 || related.length > 0)',
+		].filter((needle) => !source.includes(needle));
 	// 移植过翻旧事的规则（deploy/dsh/port_memory_rules.py）的 release：镜像的是新的接线（composeRecall）。
 	if (source.includes("from './recall-rules.mjs'"))
 		return [
@@ -603,7 +615,10 @@ function composeRecall(world, view, { source, agent, scope }) {
 	let memories = [];
 	let error;
 	try {
-		if (recall.plan.recall)
+		// 第 2 轮以后：runtime 自己的出口函式（过统一的隐私关卡）；上一版：照抄的接线。
+		if (typeof runtime.recallMemories === 'function')
+			memories = runtime.recallMemories(scope, recall, source.text);
+		else if (recall.plan.recall)
 			memories = runtime.memory.recallAcross(
 				scope === 'group' ? ['group'] : [scope, 'group'],
 				recall.query || source.text,
@@ -619,10 +634,13 @@ function composeRecall(world, view, { source, agent, scope }) {
 	if (view === 'group') {
 		const people = recall.plan.recall ? runtime.recentSpeakers(source) : [];
 		try {
-			notesText = runtime.notes.context(people, {
-				admit: (line) => runtime.noteLabel(line, recall),
-				...(runtime.namesVisible ? { names: runtime.namesVisible(recall.where) } : {}),
-			});
+			notesText =
+				typeof runtime.cardsText === 'function'
+					? runtime.cardsText(people, recall)
+					: runtime.notes.context(people, {
+							admit: (line) => runtime.noteLabel(line, recall),
+							...(runtime.namesVisible ? { names: runtime.namesVisible(recall.where) } : {}),
+						});
 		} catch {
 			notesText = '';
 		}

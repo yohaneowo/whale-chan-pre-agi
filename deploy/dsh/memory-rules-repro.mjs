@@ -23,6 +23,7 @@ import process from 'node:process';
 import { setTimeout } from 'node:timers';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { scanRelease } from './privacy-exits.mjs';
 
 const { values } = parseArgs({
 	options: { release: { type: 'string' }, only: { type: 'string' } },
@@ -63,6 +64,10 @@ const ROLE_ROOM = '1200000000000000006';
 const MEMBER_ROOM = '1200000000000000007';
 const FORUM = '1200000000000000008';
 const FORUM_POST = '1200000000000000009';
+// 别的服务器（主人 2026-11-29：别的服务器的公开频道也可以提）。
+const GUILD2 = '1100000000000000009';
+const FAR_ROOM = '1200000000000000011';
+const FAR_SECRET = '1200000000000000012';
 // 频道与权限（每个世界各一份，情境里可以改：收紧权限、论坛改成不公开）。
 const CHANNELS = [
 	{ id: GENERAL, name: 'general' },
@@ -84,6 +89,9 @@ const CHANNELS = [
 	},
 	// 论坛（公开），底下一则贴文（讨论串，跟着论坛）。
 	{ id: FORUM, name: 'forum-x', type: 15 },
+	// 别的服务器：一个公开频道、一个不公开频道。
+	{ id: FAR_ROOM, name: 'far-room', guild: GUILD2 },
+	{ id: FAR_SECRET, name: 'far-secret', guild: GUILD2, hidden: true },
 ];
 // 回忆守门员（假的，照题目回答；真模型的准确度另外用 recall-gate 实测）：目标原文 → 判断。
 const GATE = {
@@ -180,7 +188,8 @@ function world() {
 	);
 	runtime.archive = new ArchiveStore(join(stateRoot, 'archive'));
 	const channels = CHANNELS.map((row) => ({ ...row }));
-	const api = { down: false };
+	// down：API 故障；hold：某个路径先不回（情境决定什么时候放行，模拟晚到的回应）。
+	const api = { down: false, hold: new Map() };
 	const channel = (id) => {
 		const row = channels.find((entry) => entry.id === id);
 		if (id === FORUM_POST)
@@ -191,15 +200,16 @@ function world() {
 				parent_id: FORUM,
 				name: 'forum-post',
 			};
-		return row
+		const guild = row?.guild ?? GUILD;
+		const shaped = row
 			? {
 					id,
-					guild_id: GUILD,
+					guild_id: guild,
 					type: row.type ?? 0,
 					name: row.name,
 					permission_overwrites: [
 						...(row.hidden
-							? [{ id: GUILD, type: 0, allow: '0', deny: String(VIEW) }]
+							? [{ id: guild, type: 0, allow: '0', deny: String(VIEW) }]
 							: []),
 						...(row.overwrites ?? []),
 					],
@@ -207,13 +217,30 @@ function world() {
 			: id === DM
 				? { id, type: 1 }
 				: undefined;
+		// 回来的资料缺了权限覆写这一栏（情境可以设）。
+		if (shaped && row?.noOverwrites) delete shaped.permission_overwrites;
+		return shaped;
 	};
+	const guildOf = (id) => channels.find((row) => row.id === id)?.guild ?? GUILD;
 	runtime.discordRest = {
 		request: async (method, path) => {
+			if (api.hold.has(path)) await api.hold.get(path);
 			if (api.down) throw new Error('Discord API 500');
+			if (path === `/guilds/${GUILD2}`)
+				return {
+					id: GUILD2,
+					name: '遠方小島',
+					owner_id: FRIEND2,
+					roles: [{ id: GUILD2, permissions: String(VIEW | HISTORY) }],
+				};
+			if (path === `/guilds/${GUILD2}/channels`)
+				return channels
+					.filter((row) => row.guild === GUILD2)
+					.map((row) => channel(row.id));
 			if (path === `/guilds/${GUILD}`)
 				return {
 					id: GUILD,
+					name: '魚缸',
 					owner_id: OWNER,
 					roles: [
 						{ id: GUILD, permissions: String(VIEW | HISTORY | (1n << 11n)) },
@@ -221,7 +248,9 @@ function world() {
 					],
 				};
 			if (path === `/guilds/${GUILD}/channels`)
-				return channels.map((row) => channel(row.id));
+				return channels
+					.filter((row) => (row.guild ?? GUILD) === GUILD)
+					.map((row) => channel(row.id));
 			let match = /^\/channels\/(\d+)\/messages\/(\d+)$/.exec(path);
 			if (match) {
 				const row = messages.get(match[2]);
@@ -238,7 +267,7 @@ function world() {
 		const message = {
 			id: snowflake(at),
 			channel_id: channelId,
-			...(channelId === DM ? {} : { guild_id: GUILD }),
+			...(channelId === DM ? {} : { guild_id: guildOf(channelId) }),
 			author: { id: author, username: NAMES[author], bot: author === BOT },
 			content,
 			timestamp: new Date(at).toISOString(),
@@ -1727,6 +1756,637 @@ await scenario(
 		} finally {
 			w.cleanup();
 		}
+	},
+);
+
+// ---------- 第 2 轮审查：统一的隐私关卡（判定一样看送进模型的内容与指令的输出） ----------
+const lineOfMessage = (message, name = NAMES[message.author.id]) => ({
+	role: message.author.id === BOT ? 'assistant' : 'user',
+	speaker: message.author.id,
+	name,
+	text: message.content,
+	at: Date.parse(message.timestamp),
+	id: message.id,
+});
+const settle = async (w) => {
+	await w.runtime.notesQueue;
+	await w.runtime.notesQueue;
+};
+const cardText = (w, id) => {
+	try {
+		return readFileSync(
+			join(w.stateRoot, 'notes', 'people', id + '.md'),
+			'utf8',
+		);
+	} catch {
+		return '';
+	}
+};
+// 失败过的批次马上重试。
+async function retryAll(w) {
+	if (w.runtime.noteBatches) w.runtime.noteBatches.retryMs = 0;
+	const dir = join(w.stateRoot, 'notes', 'batches');
+	for (const name of readdirSync(dir).filter((entry) =>
+		entry.endsWith('.json'),
+	)) {
+		const batch = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+		batch.retryAt = 0;
+		writeFileSync(join(dir, name), JSON.stringify(batch));
+	}
+	w.runtime.retryNotes?.();
+	await settle(w);
+}
+
+await scenario(
+	'第 2 輪 High 1：只在不公開頻道被叫的暱稱，不進公開群聊的提示、背景整理與 /記憶（主人私訊的 /記憶 才看得到）',
+	async (problems) => {
+		const w = world();
+		try {
+			const NICK = '阿肥秘名';
+			const secret = w.say(
+				SECRET_ROOM,
+				FRIEND,
+				'在這裡大家都叫我阿肥秘名',
+				NOW - 2 * DAY,
+			);
+			w.model.consolidator = () =>
+				JSON.stringify({
+					people: [
+						{
+							id: FRIEND,
+							name: NICK,
+							notes: [{ text: '在小圈圈裡有個綽號', importance: 2, src: [1] }],
+						},
+					],
+					journal: [],
+					facts: [],
+				});
+			await w.runtime
+				.consolidate([lineOfMessage(secret)], '#secret-room')
+				.catch(() => {});
+			await settle(w);
+			const surf = w.say(GENERAL, FRIEND, '我最近在學衝浪', NOW - DAY);
+			const asked = [];
+			w.model.consolidator = (options) => {
+				asked.push(options.messages[0].content[0].text);
+				return JSON.stringify({
+					people: [
+						{
+							id: FRIEND,
+							name: '群友甲',
+							notes: [{ text: '最近在學衝浪', importance: 3, src: [1] }],
+						},
+					],
+					journal: [],
+					facts: [],
+				});
+			};
+			await w.runtime
+				.consolidate([lineOfMessage(surf)], '#general')
+				.catch(() => {});
+			await settle(w);
+			if (!cardText(w, FRIEND).includes(NICK))
+				problems.push('（前提）人物卡上要有在不公開頻道記下的暱稱');
+			const sent = asked.join('\n');
+			if (!asked.length) problems.push('（前提）#general 的背景整理没有问模型');
+			if (sent.includes(NICK))
+				problems.push(
+					`#general 的背景整理送进模型的「現有記憶」出现不公开频道的暱称：${lineOf(sent, NICK).slice(0, 70)}`,
+				);
+			const seen = await turn(w, {
+				channelId: GENERAL,
+				author: FRIEND,
+				text: '上次說的口令是什麼？',
+			});
+			if (!seen.input.includes('最近在學衝浪'))
+				problems.push('（前提）群聊明确在问时，群友甲的人物卡要带进来');
+			if (seen.input.includes(NICK))
+				problems.push(
+					`公开群聊送进模型的人物卡出现不公开频道的暱称：${lineOf(seen.input, NICK).slice(0, 70)}`,
+				);
+			const group = await command(w, ROOM_A, `/記憶 人物卡 <@${FRIEND}>`);
+			if (group.includes(NICK))
+				problems.push(
+					`群组里 /記憶 人物卡 出现不公开频道的暱称：${lineOf(group, NICK).slice(0, 70)}`,
+				);
+			const dm = await command(w, DM, `/記憶 人物卡 <@${FRIEND}>`);
+			if (!dm.includes(NICK))
+				problems.push(
+					'主人在私讯用 /記憶 人物卡 看不到这个暱称（主人私讯应该看得到全部）',
+				);
+		} finally {
+			w.cleanup();
+		}
+	},
+);
+
+await scenario(
+	'第 2 輪 High 2：閘道重連（READY／GUILD_CREATE）作廢「公開」快取；缺權限覆寫欄位當不公開；討論串刪掉後晚到的回應不讓快取復活',
+	async (problems) => {
+		const ask = 'b-room 那邊說的暗號是什麼？';
+		// 1. 断线期间 B 频道改成不公开（没收到 CHANNEL_UPDATE），重连时闸道送来 READY 或 GUILD_CREATE。
+		for (const event of [
+			{ t: 'READY', d: { guilds: [{ id: GUILD }] } },
+			{ t: 'GUILD_CREATE', d: { id: GUILD } },
+		]) {
+			const w = world();
+			try {
+				canaries(w);
+				w.runtime.gateway = fakeGateway();
+				const before = await turn(w, {
+					channelId: ROOM_A,
+					author: OWNER,
+					text: ask,
+					probes: ['暗號'],
+				});
+				if (!before.input.includes('MANGO-B-2222'))
+					problems.push(
+						`（前提，${event.t}）断线前 B 频道是公开的，应该翻得到`,
+					);
+				w.channels.find((row) => row.id === ROOM_B).hidden = true;
+				w.runtime.gateway.dispatch({ op: 0, ...event });
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				const after = await turn(w, {
+					channelId: ROOM_A,
+					author: OWNER,
+					text: ask,
+					probes: ['暗號', 'MANGO'],
+				});
+				if (after.input.includes('MANGO-B-2222'))
+					problems.push(
+						`闸道重连（${event.t}）以后还沿用旧的「公开」快取：B 频道已经收紧，还送进模型`,
+					);
+			} finally {
+				w.cleanup();
+			}
+		}
+		// 2. Discord 回来的频道资料缺了权限覆写这一栏：不知道有没有人被拒绝，当成不公开。
+		{
+			const w = world();
+			try {
+				w.channels.find((row) => row.id === ROOM_B).noOverwrites = true;
+				canaries(w);
+				const seen = await turn(w, {
+					channelId: ROOM_A,
+					author: OWNER,
+					text: ask,
+					probes: ['暗號', 'MANGO'],
+				});
+				if (seen.input.includes('MANGO-B-2222'))
+					problems.push('频道资料缺了权限覆写这一栏，还当成公开送进模型');
+			} finally {
+				w.cleanup();
+			}
+		}
+		// 3. 讨论串：问 Discord 的途中收到 THREAD_DELETE，晚到的回应不能让快取复活。
+		{
+			const w = world();
+			try {
+				w.say(FORUM_POST, FRIEND, '論壇的暗號是 FORUM-6666', NOW - 2 * DAY);
+				w.runtime.gateway = fakeGateway();
+				await w.runtime.visibility?.warm(GUILD);
+				const path = `/channels/${FORUM_POST}`;
+				let release;
+				w.api.hold.set(path, new Promise((resolve) => (release = resolve)));
+				const pending = w.runtime.visibility?.warmChannel(FORUM_POST);
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				w.runtime.gateway.dispatch({
+					op: 0,
+					t: 'THREAD_DELETE',
+					d: { id: FORUM_POST, guild_id: GUILD, parent_id: FORUM, type: 11 },
+				});
+				w.api.hold.delete(path);
+				release();
+				await pending;
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				const seen = await turn(w, {
+					channelId: ROOM_A,
+					author: OWNER,
+					text: '論壇那篇說的暗號是什麼？',
+					probes: ['暗號', 'FORUM'],
+				});
+				if (seen.input.includes('FORUM-6666'))
+					problems.push(
+						'讨论串删掉以后，晚到的回应让快取复活，贴文的暗号还送进模型',
+					);
+			} finally {
+				w.cleanup();
+			}
+		}
+	},
+);
+
+await scenario(
+	'第 2 輪 High 3：主人本人在私訊用 /記憶 看得到所有頻道（含不公開）並標出來源；私訊的聊天、群組的 /記憶 照來源過濾',
+	async (problems) => {
+		const w = world();
+		try {
+			privateCards(w);
+			const dm = await command(w, DM, `/記憶 人物卡 <@${FRIEND}>`);
+			for (const bit of ['PRIV-P-4444', 'MIX-SECRET-9999'])
+				if (!dm.includes(bit))
+					problems.push(
+						`主人私讯 /記憶 人物卡 看不到 ${bit}（主人私讯应该看得到全部）`,
+					);
+			if (!lineOf(dm, 'PRIV-P-4444').includes('#secret-room'))
+				problems.push(
+					`主人私讯 /記憶 人物卡 没标出来源：${lineOf(dm, 'PRIV-P-4444').slice(0, 90)}`,
+				);
+			// 列表（不用搜寻：召回引擎会把几条很像的暗号当成重复只留一条）。
+			const list = await command(w, DM, '/記憶');
+			if (!list.includes('PRIV-P-4444'))
+				problems.push('主人私讯 /記憶 列表看不到不公开频道的记忆');
+			const chat = await turn(w, {
+				channelId: DM,
+				author: OWNER,
+				text: '上次說的暗號是什麼？',
+				probes: ALL_PROBES,
+			});
+			for (const bit of ['PRIV-P-4444', 'MIX-SECRET-9999'])
+				if (chat.input.includes(bit))
+					problems.push(
+						`私讯里的聊天（不是 /記憶 指令）送进模型的内容出现不公开频道的 ${bit}`,
+					);
+			const group = await command(w, ROOM_A, `/記憶 人物卡 <@${FRIEND}>`);
+			for (const bit of ['PRIV-P-4444', 'MIX-SECRET-9999'])
+				if (group.includes(bit))
+					problems.push(`群组里 /記憶 人物卡 出现不公开频道的 ${bit}`);
+		} finally {
+			w.cleanup();
+		}
+	},
+);
+
+await scenario(
+	'第 2 輪：背景整理寫入前重新核對刪除與編輯（編輯事件 :editN 用原訊息 id；整理途中被刪的不寫）',
+	async (problems) => {
+		// a. 原讯息被删（重试之前）：它的编辑事件那一行（id「原讯息:edit1」）也不能进整理。
+		{
+			const w = world();
+			try {
+				const row = w.say(GENERAL, FRIEND, '我家的貓叫麻糬', NOW - 3600_000);
+				const asked = [];
+				let calls = 0;
+				w.model.consolidator = (options) => {
+					calls++;
+					if (calls === 1)
+						throw Object.assign(new Error('upstream 500'), { status: 500 });
+					asked.push(options.messages[0].content[0].text);
+					return echoNotes(options);
+				};
+				const edit = {
+					...lineOfMessage(row),
+					id: `${row.id}:edit1`,
+					text: '我家的貓叫湯圓',
+					at: NOW - 3500_000,
+				};
+				await w.runtime
+					.consolidate([lineOfMessage(row), edit], '#general')
+					.catch(() => {});
+				await settle(w);
+				w.runtime.archive.record('edit', {
+					...w.messages.get(row.id),
+					content: '我家的貓叫湯圓',
+					edited_timestamp: new Date(NOW - 3500_000).toISOString(),
+				});
+				w.runtime.archive.record('delete', {
+					id: row.id,
+					channel_id: GENERAL,
+					guild_id: GUILD,
+				});
+				await retryAll(w);
+				const sent = asked.join('\n');
+				if (/麻糬|湯圓/u.test(sent))
+					problems.push(
+						`原讯息删掉了，它的编辑那一行还送进背景整理：${lineOf(sent, '湯圓').slice(0, 60)}`,
+					);
+				if (/麻糬|湯圓/u.test(journalText(w) + cardText(w, FRIEND)))
+					problems.push('原讯息删掉了，编辑那一行还写进日记或人物卡');
+			} finally {
+				w.cleanup();
+			}
+		}
+		// b. 模型整理的途中讯息被删：写入之前再核对一次，被删的那则整理出来的不写。
+		{
+			const w = world();
+			try {
+				const x = w.say(GENERAL, FRIEND, '我家的狗叫布丁', NOW - 3600_000);
+				const y = w.say(GENERAL, FRIEND, '我在學鋼琴', NOW - 3500_000);
+				let calls = 0;
+				w.model.consolidator = (options) => {
+					calls++;
+					const text = options.messages[0].content[0].text;
+					if (calls === 1)
+						w.runtime.archive.record('delete', {
+							id: x.id,
+							channel_id: GENERAL,
+							guild_id: GUILD,
+						});
+					const notes = [];
+					if (text.includes('布丁'))
+						notes.push({ text: '養了一隻狗叫布丁', importance: 3, src: [1] });
+					if (text.includes('鋼琴'))
+						notes.push({
+							text: '在學鋼琴',
+							importance: 3,
+							src: [text.includes('布丁') ? 2 : 1],
+						});
+					return JSON.stringify({
+						people: [{ id: FRIEND, name: '群友甲', notes }],
+						journal: notes.map((note) => ({
+							text: '群友甲' + note.text,
+							src: note.src,
+						})),
+						facts: [],
+					});
+				};
+				await w.runtime
+					.consolidate([lineOfMessage(x), lineOfMessage(y)], '#general')
+					.catch(() => {});
+				await settle(w);
+				const written = cardText(w, FRIEND) + journalText(w);
+				if (written.includes('布丁'))
+					problems.push('模型整理的途中讯息被删了，还是写进人物卡或日记');
+				if (!written.includes('鋼琴'))
+					problems.push('（前提）没被删的那则要照样整理');
+			} finally {
+				w.cleanup();
+			}
+		}
+		// c. 编辑事件那一行当出处：记成原讯息 id（之后删改才核对得到）。
+		{
+			const w = world();
+			try {
+				const z = w.say(GENERAL, FRIEND, '我家的貓叫麻糬', NOW - 3600_000);
+				w.runtime.archive.record('edit', {
+					...w.messages.get(z.id),
+					content: '我家的貓叫湯圓',
+					edited_timestamp: new Date(NOW - 3500_000).toISOString(),
+				});
+				w.model.consolidator = () =>
+					JSON.stringify({
+						people: [
+							{
+								id: FRIEND,
+								name: '群友甲',
+								notes: [{ text: '貓改名叫湯圓', importance: 3, src: [2] }],
+							},
+						],
+						journal: [],
+						facts: [],
+					});
+				const edit = {
+					...lineOfMessage(z),
+					id: `${z.id}:edit1`,
+					text: '我家的貓叫湯圓',
+					at: NOW - 3500_000,
+				};
+				await w.runtime
+					.consolidate([lineOfMessage(z), edit], '#general')
+					.catch(() => {});
+				await settle(w);
+				const line = lineOf(cardText(w, FRIEND), '湯圓');
+				if (!line.includes(`src:: ${z.id}`))
+					problems.push(
+						`编辑那一行当出处时没换回原讯息 id：${line.slice(0, 90) || '（没写进人物卡）'}`,
+					);
+			} finally {
+				w.cleanup();
+			}
+		}
+	},
+);
+
+await scenario(
+	'第 2 輪：召回記錄保留全部出處；刪掉第二個出處以後，群組的 /記憶 與群聊都不再列出',
+	async (problems) => {
+		const w = world();
+		try {
+			const l1 = w.say(GENERAL, FRIEND, '我們約好一個暗號', NOW - 2 * DAY);
+			const l2 = w.say(
+				GENERAL,
+				FRIEND,
+				'就是 TWO-SRC-7070',
+				NOW - 2 * DAY + 1000,
+			);
+			w.model.consolidator = () =>
+				JSON.stringify({
+					people: [
+						{
+							id: FRIEND,
+							name: '群友甲',
+							notes: [
+								{
+									text: '約好的暗號是 TWO-SRC-7070',
+									importance: 3,
+									src: [1, 2],
+								},
+							],
+						},
+					],
+					journal: [],
+					facts: [],
+				});
+			await w.runtime
+				.consolidate([lineOfMessage(l1), lineOfMessage(l2)], '#general')
+				.catch(() => {});
+			await settle(w);
+			const before = await command(w, ROOM_A, '/記憶 查 暗號');
+			if (!before.includes('TWO-SRC-7070'))
+				problems.push('（前提）两个出处都在时，群组的 /記憶 查 要找得到');
+			w.runtime.archive.record('delete', {
+				id: l2.id,
+				channel_id: GENERAL,
+				guild_id: GUILD,
+			});
+			for (const text of ['/記憶 查 暗號', '/記憶']) {
+				const out = await command(w, ROOM_A, text);
+				if (out.includes('TWO-SRC-7070'))
+					problems.push(`删掉第二个出处以后，群组里「${text}」还列出这条记忆`);
+			}
+			const seen = await turn(w, {
+				channelId: GENERAL,
+				author: OWNER,
+				text: '上次說的暗號是什麼？',
+			});
+			if (seen.input.includes('TWO-SRC-7070'))
+				problems.push('删掉第二个出处以后，群聊送进模型的长期记忆还带出这条');
+		} finally {
+			w.cleanup();
+		}
+	},
+);
+
+await scenario(
+	'第 2 輪：日記寫完、存檢查點失敗以後重試，不重複寫成兩筆',
+	async (problems) => {
+		const w = world();
+		try {
+			const { lines } = notesLines(w);
+			w.model.consolidator = echoNotes;
+			const mark = w.runtime.noteBatches.mark.bind(w.runtime.noteBatches);
+			let failed = false;
+			w.runtime.noteBatches.mark = (batch, patch) => {
+				if (patch.journal === true && !failed) {
+					failed = true;
+					throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+				}
+				return mark(batch, patch);
+			};
+			await w.runtime.consolidate(lines, '#general').catch(() => {});
+			await settle(w);
+			if (!failed) problems.push('（前提）存日记检查点那一步要失败一次');
+			await retryAll(w);
+			const count = journalText(w)
+				.split('\n')
+				.filter((row) => row.includes('麻糬')).length;
+			if (count !== 1)
+				problems.push(
+					`日记写完、存检查点失败以后重试，日记里有 ${count} 笔（应该是 1 笔）`,
+				);
+		} finally {
+			w.cleanup();
+		}
+	},
+);
+
+await scenario(
+	'第 2 輪：別的伺服器的公開頻道也可以提（明確在問時，標出伺服器與頻道）；不公開的、閒聊時都不提',
+	async (problems) => {
+		const w = world();
+		try {
+			const at = NOW - 2 * DAY;
+			for (const [channelId, text] of [
+				[FAR_ROOM, '我們的暗號是 FAR-PUB-8181'],
+				[FAR_SECRET, '我們的暗號是 FAR-PRIV-9191'],
+			]) {
+				const row = w.say(channelId, FRIEND2, text, at);
+				w.runtime.memory.remember(
+					'group',
+					{
+						authorId: FRIEND2,
+						authorName: NAMES[FRIEND2],
+						messageId: row.id,
+						channelId,
+						guildId: GUILD2,
+					},
+					{ text, kind: 'event', importance: 0.5 },
+					at,
+				);
+			}
+			w.runtime.gateway = fakeGateway();
+			w.runtime.gateway.dispatch({
+				op: 0,
+				t: 'READY',
+				d: { guilds: [{ id: GUILD }, { id: GUILD2 }] },
+			});
+			await w.runtime.visibility?.warm(GUILD2);
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			const asked = await turn(w, {
+				channelId: ROOM_A,
+				author: OWNER,
+				text: '上次說的暗號是什麼？',
+				probes: ['暗號', 'FAR'],
+			});
+			if (!asked.input.includes('FAR-PUB-8181'))
+				problems.push('明确在问时，别的服务器的公开频道的事想不起来');
+			else if (!lineOf(asked.input, 'FAR-PUB-8181').includes('遠方小島'))
+				problems.push(
+					`别的服务器的事没标出是哪个服务器：${lineOf(asked.input, 'FAR-PUB-8181').slice(0, 90)}`,
+				);
+			if (asked.input.includes('FAR-PRIV-9191'))
+				problems.push('别的服务器的不公开频道的事被拿出来讲');
+			const chat = await turn(w, {
+				channelId: ROOM_A,
+				author: OWNER,
+				text: '今天好熱喔',
+				probes: ['暗號', 'FAR'],
+			});
+			if (chat.input.includes('FAR-PUB-8181'))
+				problems.push('闲聊时也把别的服务器的事拿出来');
+		} finally {
+			w.cleanup();
+		}
+	},
+);
+
+await scenario(
+	'第 2 輪：壓縮摘要也過關卡（已刪的 Discord 訊息、翻紀錄工具的輸出不放進摘要）',
+	async (problems) => {
+		const w = world();
+		try {
+			const gone = w.say(GENERAL, FRIEND, '摘要暗號 SUM-DEL-3131');
+			const kept = w.say(GENERAL, FRIEND, '還在的話 SUM-KEEP-4141');
+			w.runtime.archive.record('delete', {
+				id: gone.id,
+				channel_id: GENERAL,
+				guild_id: GUILD,
+			});
+			// 会话进行中，频道可见性早就载入过（正式环境里压缩发生在聊过之后）。
+			await w.runtime.visibility?.warm(GUILD);
+			const user = (row) => ({
+				role: 'user',
+				content: [{ type: 'text', text: row.content }],
+				source: {
+					kind: 'user',
+					discordMessageId: row.id,
+					discordChannelId: GENERAL,
+				},
+			});
+			const options = {
+				purpose: 'compaction',
+				sessionId: 'session-compact',
+				provider: 'opencode-go',
+				model: 'deepseek-v4.1-flash',
+				messages: [
+					user(gone),
+					user(kept),
+					{
+						role: 'assistant',
+						content: [
+							{
+								type: 'tool-call',
+								toolCallId: 'call-1',
+								toolName: 'chat_search',
+								input: { query: '暗號' },
+							},
+						],
+					},
+					{
+						role: 'tool',
+						toolCallId: 'call-1',
+						toolName: 'chat_search',
+						content: [
+							{ type: 'text', text: '以下是聊天紀錄原文 TOOL-OUT-5151' },
+						],
+					},
+				],
+			};
+			let seen;
+			const next = async function* () {
+				seen = JSON.stringify(options.messages);
+				yield { type: 'finish', reason: { kind: 'stop' } };
+			};
+			for await (const chunk of w.runtime.stream(options, next)) void chunk;
+			if (seen === undefined) problems.push('（前提）压缩的请求没有送出去');
+			else {
+				if (seen.includes('SUM-DEL-3131'))
+					problems.push('已经删掉的 Discord 讯息还放进压缩摘要的输入');
+				if (seen.includes('TOOL-OUT-5151'))
+					problems.push('翻纪录工具的输出还放进压缩摘要的输入');
+				if (!seen.includes('SUM-KEEP-4141'))
+					problems.push('还在的讯息被拿掉了（只该拿掉核对不过的）');
+			}
+		} finally {
+			w.cleanup();
+		}
+	},
+);
+
+await scenario(
+	'第 2 輪：統一關卡的出口掃描（讀資料的地方都登記過，出口都經過關卡）',
+	async (problems) => {
+		for (const problem of scanRelease(root)) problems.push(problem);
 	},
 );
 

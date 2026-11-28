@@ -2,11 +2,12 @@
 //   1. 有线索才翻：打招呼、闲聊、只 @ 不翻；要接上更早以前的事才翻。要不要翻不靠关键字（跟「要不要画」一样，
 //      规则是无底洞）：她要回话之前，另外问一次「回忆守门员」模型（见下面 createRecallGate）。
 //   2. 能翻哪里（先按范围过滤，再搜寻）：服务器、频道、讨论串、私讯各自分开。
-//      群聊只翻这个频道；同服务器的公开频道要有人明确问到（点名那个频道，或明确在问以前的事）才翻，而且要说出来源。
-//      私讯可以想起公开频道的事；私讯、不是所有人都看得到的频道（含私人讨论串）不拿到别的地方讲。
-//      这一条是程式硬性过滤，守门员怎么判都一样。
+//      群聊只翻这个频道；别的公开频道（含别的服务器的）要有人明确问到（点名那个频道，或明确在问以前的事）才翻，
+//      而且要说出来源。私讯可以想起公开频道的事；私讯、不是所有人都看得到的频道（含私人讨论串）不拿到别的地方讲。
+//      这一条是程式硬性过滤，守门员怎么判都一样；判断只在统一的隐私关卡（privacy-gate.mjs）做。
 //   3. 翻多久以前的：平常 6 个月内，有提到日期才查更早。
-// 近期旁听、自动想起、工具、模型最后拿到的内容（闸道附上的记忆）都用这里同一套规则。
+// 这里提供「这一轮要不要翻、翻哪段时间」（recallPlan）与「频道是不是公开」（ChannelVisibility）；
+// 能不能给一律问 privacy-gate.mjs 的 PrivacyGate.pass。
 import { randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers';
 
@@ -215,36 +216,16 @@ export const TOOL_BUDGET = 2;
 export const inWindow = (at, plan) =>
 	Number.isFinite(at) && at >= plan.since && at <= plan.until;
 
-// 一则讯息（原文帐本的一行，或带频道的记忆）在这一轮能不能用、怎么标来源：
-//   where：这一轮在哪里说话 { guildId, channelId, dm }；
-//   回传 'here'（同一个地方）、'elsewhere'（别的公开频道，要说是哪里听来的），或 null（不能用）。
-export function placeOf(row, where, plan, isPublic) {
-	if (!row || !where?.channelId) return null;
-	const channel = String(row.channel_id ?? row.channelId ?? '');
-	const guild = row.guild_id ?? row.guildId ?? null;
-	if (!channel) return null;
-	const direct = row.scope ? row.scope === 'dm' : !guild;
-	if (direct) return where.dm && channel === where.channelId ? 'here' : null;
-	if (
-		!where.dm &&
-		channel === where.channelId &&
-		guild === (where.guildId ?? null)
-	)
-		return 'here';
-	if (!isPublic(channel)) return null;
-	if (where.dm) return 'elsewhere';
-	if (guild !== (where.guildId ?? null)) return null;
-	// 别的公开频道：有人点名那个频道，或明确在问以前的事，才拿出来。
-	return plan.channels.has(channel) || plan.explicit ? 'elsewhere' : null;
-}
-
 // 频道是不是「所有人都看得到」（公开）。宁可不提：
 //   - 看完整的权限覆写：@everyone 要能检视频道、读讯息历史；只要有任何一个角色或个人的覆写拒绝了这两个之一，
-//     就有人看不到，不算公开。
+//     就有人看不到，不算公开。回来的资料缺栏位、格式不对（没有覆写清单、覆写没有 type／allow／deny）：当成不公开。
 //   - 快取最多 10 分钟（过了就当不公开，同时重新载入）；Discord 通知频道、角色、服务器、讨论串有变动时
-//     （invalidate），那个服务器的快取立刻作废、重新载入。
+//     （invalidate），那个服务器的快取立刻作废、重新载入。闸道重新连上（READY、RESUMED）全部作废，
+//     GUILD_CREATE（重连或新加入服务器时送来）作废那个服务器：断线期间漏掉的权限变动不会沿用旧的「公开」。
 //   - 还没载入、载入失败、API 出错、回的东西不对：一律当成不公开。载入失败时把那个服务器原本的快取也作废。
+//   - 作废之后才回来的旧请求（载入途中被作废、讨论串删掉以后才到的回应）：结果不用，不让快取复活。
 //   - 讨论串（含论坛贴文）跟着上层频道「现在」的状态；私人讨论串不公开。
+//   - 别的服务器的公开频道也算（主人 2026-11-29 的决定）：知道的服务器（收过讯息、闸道送来过）都会载入。
 export class ChannelVisibility {
 	constructor(fetch, { ttl = 600_000, now = Date.now } = {}) {
 		this.fetch = fetch;
@@ -252,9 +233,16 @@ export class ChannelVisibility {
 		this.now = now;
 		this.channels = new Map();
 		this.guilds = new Map();
+		this.guildNames = new Map();
 		this.loading = new Map();
 		// 每个服务器作废过几次：载入途中作废的，载回来的结果不用（可能是变动之前的）。
 		this.epochs = new Map();
+		// 整个闸道重连过几次（READY）：之前发出去的请求一律不用。
+		this.generation = 0;
+		// 删掉的频道与讨论串：之后才回来的旧回应不能让它复活。
+		this.removed = new Set();
+		// 知道的服务器（别的服务器的公开频道也要能判断）。
+		this.known = new Set();
 	}
 
 	fresh(guildId) {
@@ -263,11 +251,13 @@ export class ChannelVisibility {
 	}
 
 	isPublic(channelId) {
-		const row = this.channels.get(String(channelId));
-		if (!row || !this.fresh(row.guildId)) return false;
+		const id = String(channelId);
+		const row = this.channels.get(id);
+		if (!row || this.removed.has(id) || !this.fresh(row.guildId)) return false;
 		if (row.thread)
-			return !row.privateThread && row.parentId !== String(channelId)
-				? this.isPublic(row.parentId)
+			return !row.privateThread && row.parentId !== id
+				? this.isPublic(row.parentId) &&
+						this.guildOf(row.parentId) === row.guildId
 				: false;
 		return row.public === true;
 	}
@@ -276,81 +266,145 @@ export class ChannelVisibility {
 		return this.channels.get(String(channelId))?.name;
 	}
 
-	// 同服务器已知的频道（id → 名字），给 recallPlan 认「点名那个频道」。
+	// 这个频道在哪个服务器（关卡核对「讯息说的服务器」跟频道真的所在的服务器一样）。
+	guildOf(channelId) {
+		return this.channels.get(String(channelId))?.guildId;
+	}
+
+	guildName(guildId) {
+		return this.guildNames.get(String(guildId ?? ''));
+	}
+
+	// 已知的频道（id → 名字），给 recallPlan 认「点名那个频道」。没给服务器就是全部服务器的。
 	names(guildId) {
 		const out = new Map();
 		for (const [id, row] of this.channels)
-			if (row.guildId === guildId && row.name) out.set(id, row.name);
+			if (
+				(!guildId || row.guildId === String(guildId)) &&
+				row.name &&
+				!this.removed.has(id)
+			)
+				out.set(id, row.name);
 		return out;
 	}
 
 	static everyone(guild, channel) {
+		const bits = (value) => {
+			if (typeof value !== 'string' || !/^\d{1,40}$/u.test(value))
+				throw new Error('bad-bits');
+			return BigInt(value);
+		};
 		try {
 			if (!guild?.id || !Array.isArray(guild.roles)) return false;
 			const role = guild.roles.find((row) => row?.id === guild.id);
 			if (!role) return false;
-			let allowed = BigInt(role.permissions ?? 0);
+			let allowed = bits(role.permissions);
 			if (allowed & ADMINISTRATOR) return true;
-			const overwrites = channel?.permission_overwrites ?? [];
+			// 覆写清单一定要有（缺了就不知道有没有人被拒绝）；每一笔都要是完整的角色或个人覆写。
+			const overwrites = channel?.permission_overwrites;
 			if (!Array.isArray(overwrites)) return false;
-			const own = overwrites.find((row) => row?.id === guild.id);
+			for (const row of overwrites)
+				if (
+					typeof row?.id !== 'string' ||
+					!/^\d{5,25}$/u.test(row.id) ||
+					![0, 1, '0', '1'].includes(row.type)
+				)
+					return false;
+			const own = overwrites.find((row) => row.id === guild.id);
 			if (own) {
-				allowed &= ~BigInt(own.deny ?? 0);
-				allowed |= BigInt(own.allow ?? 0);
+				allowed &= ~bits(own.deny);
+				allowed |= bits(own.allow);
 			}
 			if ((allowed & SEE_ALL) !== SEE_ALL) return false;
 			// 角色（type 0）或个人（type 1）的覆写拒绝检视或读历史：有人看不到。
 			return !overwrites.some(
-				(row) =>
-					row?.id !== guild.id && (BigInt(row?.deny ?? 0) & SEE_ALL) !== 0n,
+				(row) => row.id !== guild.id && (bits(row.deny) & SEE_ALL) !== 0n,
 			);
 		} catch {
 			return false;
 		}
 	}
 
+	// 记下一个服务器（之后 warmAll 会载入它）。
+	track(guildId) {
+		const id = String(guildId ?? '');
+		if (/^\d{5,25}$/u.test(id)) this.known.add(id);
+	}
+
 	// 作废一个服务器的快取（权限、频道、角色有变动，或载入失败），并在背景重新载入。
 	invalidate(guildId, { reload = true } = {}) {
 		const id = String(guildId ?? '');
-		if (!/^\d{5,25}$/.test(id)) return;
+		if (!/^\d{5,25}$/u.test(id)) return;
 		this.guilds.delete(id);
 		this.epochs.set(id, (this.epochs.get(id) ?? 0) + 1);
 		if (reload) void this.warm(id);
 	}
 
-	// Discord 闸道事件（频道、讨论串、角色、服务器有变动）：作废那个服务器，回传 true。讨论串自己的资料也丢掉，下次重问。
+	// 全部作废（闸道重新连上）。
+	invalidateAll({ reload = true } = {}) {
+		this.generation += 1;
+		for (const id of new Set([...this.guilds.keys(), ...this.known]))
+			this.invalidate(id, { reload });
+	}
+
+	// Discord 闸道事件：频道、讨论串、角色、服务器有变动，或闸道重新连上：作废，回传 true。
+	// 讨论串自己的资料也丢掉，下次重问；删掉的频道与讨论串记下来，晚到的回应不能让它复活。
 	observe(event) {
 		const data = event?.d;
-		if (!data || typeof event.t !== 'string') return false;
-		if (/^(?:CHANNEL|THREAD)_(?:CREATE|UPDATE|DELETE)$/.test(event.t)) {
-			if (
-				event.t.startsWith('THREAD_') ||
-				this.channels.get(String(data.id))?.thread
-			)
-				this.channels.delete(String(data.id));
+		if (typeof event?.t !== 'string') return false;
+		if (event.t === 'READY' || event.t === 'RESUMED') {
+			for (const guild of Array.isArray(data?.guilds) ? data.guilds : [])
+				this.track(guild?.id);
+			this.invalidateAll();
+			return true;
+		}
+		if (!data) return false;
+		if (/^(?:CHANNEL|THREAD)_(?:CREATE|UPDATE|DELETE)$/u.test(event.t)) {
+			const id = String(data.id ?? '');
+			if (event.t.startsWith('THREAD_') || this.channels.get(id)?.thread)
+				this.channels.delete(id);
+			if (event.t.endsWith('_DELETE')) {
+				this.channels.delete(id);
+				this.removed.add(id);
+			}
 			this.invalidate(data.guild_id);
 			return true;
 		}
-		if (/^GUILD_ROLE_(?:CREATE|UPDATE|DELETE)$/.test(event.t)) {
+		if (
+			event.t === 'THREAD_LIST_SYNC' ||
+			/^GUILD_ROLE_(?:CREATE|UPDATE|DELETE)$/u.test(event.t)
+		) {
 			this.invalidate(data.guild_id);
 			return true;
 		}
-		if (event.t === 'GUILD_UPDATE' || event.t === 'GUILD_DELETE') {
-			this.invalidate(data.id, { reload: event.t === 'GUILD_UPDATE' });
+		if (event.t === 'GUILD_CREATE' || event.t === 'GUILD_UPDATE') {
+			this.track(data.id);
+			this.invalidate(data.id);
+			return true;
+		}
+		if (event.t === 'GUILD_DELETE') {
+			this.invalidate(data.id, { reload: false });
 			return true;
 		}
 		return false;
 	}
 
+	// 载入所有知道的服务器（别的服务器的公开频道也要判断得出来）。
+	warmAll() {
+		return Promise.all([...this.known].map((id) => this.warm(id)));
+	}
+
 	// 载入一个服务器所有频道的可见性。快取过了一半就提早重载（用的时候还新鲜）。
 	warm(guildId) {
 		const id = String(guildId ?? '');
-		if (!/^\d{5,25}$/.test(id)) return Promise.resolve();
+		if (!/^\d{5,25}$/u.test(id)) return Promise.resolve();
+		this.track(id);
 		const at = this.guilds.get(id);
 		if (at !== undefined && this.now() - at < this.ttl / 2)
 			return Promise.resolve();
 		if (this.loading.has(id)) return this.loading.get(id);
 		const epoch = this.epochs.get(id) ?? 0;
+		const generation = this.generation;
 		const task = (async () => {
 			let guild;
 			let channels;
@@ -362,7 +416,11 @@ export class ChannelVisibility {
 			} catch {
 				guild = undefined;
 			}
-			if ((this.epochs.get(id) ?? 0) !== epoch) return 'stale';
+			if (
+				(this.epochs.get(id) ?? 0) !== epoch ||
+				this.generation !== generation
+			)
+				return 'stale';
 			if (
 				guild?.id !== id ||
 				!Array.isArray(guild.roles) ||
@@ -376,12 +434,13 @@ export class ChannelVisibility {
 			for (const [key, row] of this.channels)
 				if (row.guildId === id && !row.thread) this.channels.delete(key);
 			for (const channel of channels)
-				if (channel?.id)
+				if (channel?.id && !this.removed.has(String(channel.id)))
 					this.channels.set(String(channel.id), {
 						guildId: id,
 						name: channel.name,
 						public: ChannelVisibility.everyone(guild, channel),
 					});
+			if (typeof guild.name === 'string') this.guildNames.set(id, guild.name);
 			this.guilds.set(id, loaded);
 		})()
 			.catch(() => this.invalidate(id, { reload: false }))
@@ -394,23 +453,35 @@ export class ChannelVisibility {
 	}
 
 	// 讨论串不在频道清单里：另外问一次（公开讨论串跟着上层频道，私人讨论串不公开）。
+	// 问的途中讨论串被删、服务器被作废、闸道重连：回来的结果不用。
 	async warmChannel(channelId) {
 		const id = String(channelId ?? '');
-		if (!/^\d{5,25}$/.test(id)) return;
+		if (!/^\d{5,25}$/u.test(id) || this.removed.has(id)) return;
 		const known = this.channels.get(id);
 		if (known && (!known.thread || this.fresh(known.guildId))) {
 			if (!this.fresh(known.guildId)) await this.warm(known.guildId);
 			return;
 		}
+		const generation = this.generation;
 		try {
 			const channel = await this.fetch(`/channels/${id}`);
 			if (channel?.id !== id || !channel.guild_id) return;
-			await this.warm(channel.guild_id);
+			const guildId = String(channel.guild_id);
+			const epoch = this.epochs.get(guildId) ?? 0;
+			await this.warm(guildId);
 			const thread =
 				PUBLIC_THREADS.has(channel.type) || channel.type === PRIVATE_THREAD;
 			if (!thread) return;
+			// 晚到的回应：讨论串已经删了、这段时间服务器有变动（作废过）、闸道重连过，都不用。
+			// （warm 自己会把作废前的结果丢掉重载；这里比的是讨论串这次请求发出去以后有没有变动。）
+			if (
+				this.removed.has(id) ||
+				this.generation !== generation ||
+				(this.epochs.get(guildId) ?? 0) !== epoch
+			)
+				return;
 			this.channels.set(id, {
-				guildId: String(channel.guild_id),
+				guildId,
 				name: channel.name,
 				thread: true,
 				privateThread: channel.type !== 10 && channel.type !== 11,

@@ -21,7 +21,8 @@ def fake_runtime():
     anchors = [port.CRYPTO[0], port.IMPORTS[0], port.CTOR[0], port.ADMIT_WARM[0], port.OLD_RELATED, port.OLD_PLACE, port.OLD_CONTEXT,
                port.OLD_DM_MEMORIES, port.OLD_DM_LINE, port.OLD_ROLE_DM, port.MANNERS[0], port.OLD_GROUP_SIGNATURE,
                port.OLD_GROUP_MEMORIES, port.OLD_PREPARE[0], port.OLD_INBOX[0], port.OLD_SPEAKERS[0], port.OLD_CONTROL_PERSON,
-               port.OLD_CONTROL_FACTS, port.OLD_CONTROL_LIST, consolidate + port.OLD_CONSOLIDATE_END, "drawRequestTool",
+               port.OLD_CONTROL_FACTS, port.OLD_CONTROL_LIST, port.COMMIT_SOURCE[0], port.COMMIT_CONTEXT[0], port.OLD_HEARTBEAT,
+               port.STREAM[0], port.IMAGE_GATE[0], consolidate + port.OLD_CONSOLIDATE_END, "drawRequestTool",
                "this.studios.has(agent.id)"]
     return JOIN.join(anchors) + "\n"
 
@@ -29,15 +30,17 @@ def fake_runtime():
 def fake_release(root):
     contents = {
         "dsh-social-runtime/index.mjs": fake_runtime(),
-        "dsh-social-runtime/memory.mjs": JOIN.join([port.MEMORY_SIGNATURE[0], port.MEMORY_CATEGORY[0]]),
-        "dsh-social-runtime/notes.mjs": JOIN.join([port.OLD_NOTES_CONTEXT, port.OLD_NOTES_CARDS, port.OLD_NOTES_UPDATE,
-                                                   port.OLD_NOTES_HEADER]),
+        "dsh-social-runtime/memory.mjs": JOIN.join([port.MEMORY_SIGNATURE[0], port.MEMORY_CATEGORY[0], port.MEMORY_SOURCES[0]]),
+        "dsh-social-runtime/notes.mjs": JOIN.join([port.NOTES_CRYPTO[0], port.OLD_NOTES_CONTEXT, port.OLD_NOTES_CARDS,
+                                                   port.OLD_NOTES_UPDATE, port.OLD_NOTES_HEADER, port.OLD_NOTES_JOURNAL]),
         "dsh-social-runtime/archive.mjs": JOIN.join([port.ARCHIVE_RELATED_OPT[0], port.ARCHIVE_RELATED_ROWS[0],
                                                      port.ARCHIVE_SEARCH_OPT[0], port.ARCHIVE_SEARCH_ROWS[0],
                                                      port.ARCHIVE_AROUND[0]]),
         "dsh-social-runtime/chat-tools.mjs": JOIN.join([port.TOOLS_IMPORT[0], port.OLD_TOOLS_EXECUTE, port.OLD_TOOLS_SEARCH,
                                                         port.OLD_TOOLS_OPEN, port.OLD_TOOLS_RENDER[0]]),
-        "dsh-plugin-discord/lib/gateway-scopes.mjs": port.OLD_SCOPES_MEMORIES,
+        "dsh-plugin-discord/lib/gateway-scopes.mjs": JOIN.join([port.OLD_SCOPES_MEMORIES, port.OLD_SCOPES_ELIGIBLE_CALL[0],
+                                                                port.OLD_SCOPES_ELIGIBLE]),
+        "dsh-plugin-discord/lib/index.js": port.PLUGIN_ELIGIBLE[0],
         "dsh-plugin-discord/lib/natural-participation.mjs": port.NP_WARN[0],
         "dsh-fish-memory/lib/index.js": port.OLD_FISH_CFG,
     }
@@ -61,7 +64,17 @@ class PortTests(unittest.TestCase):
         self.assertIn("this.recallFor(", ported)
         # 第 1 轮审查：要不要翻问回忆守门员；/記憶 的输出照范围；闸道的权限变动事件让快取作废；批次自己醒来。
         self.assertIn("return this.studios.has(agent.id) ? undefined : this.awaitRecall(source, agent);", ported)
-        self.assertIn("this.scopeView(this.whereOf(this.ingress.get(message.id)))", ported)
+        self.assertIn("const view = this.commandView(message);", ported)
+        # 第 2 轮审查：统一的隐私关卡。所有出口都呼叫 this.privacy.pass；以前各自判断的函式都拿掉了。
+        self.assertIn("this.privacy = new PrivacyGate({", ported)
+        self.assertIn("import { PrivacyGate, baseId } from './privacy-gate.mjs';", ported)
+        for gone in ("placeOf(", "recordPlace(", "noteLabel(", "namesVisible(", "scopeView(", "name_places"):
+            self.assertNotIn(gone, ported)
+        self.assertIn("{ purpose: 'scope', ownerCommand: !message.guild_id }", ported)
+        self.assertIn("options.messages = this.privacy.compaction(options.messages);", ported)
+        self.assertIn("this.heartbeatAllowed(material, target, destination)", ported)
+        self.assertIn("commitmentRecall: this.checkedCommitments(source.commitmentRecall, source),", ported)
+        self.assertIn("runtime.imageMemory.match = function (hash, id, scope) {", ported)
         self.assertIn("if (this.visibility.observe(payload)) this.recallPlans.clear();", ported)
         self.assertIn("if (!failure.gaveUp) this.scheduleNotes();", ported)
         self.assertIn("return this.noteTasks.get(batch.id) ?? this.queueNoteBatch(batch.id);", ported)
@@ -78,8 +91,11 @@ class PortTests(unittest.TestCase):
             port.port_runtime(fake_runtime().replace("maxTokens: 800,", "maxTokens: 900,"))
 
     def test_each_file_refuses_a_second_port(self):
-        for fn, text in ((port.port_memory, JOIN.join([port.MEMORY_SIGNATURE[0], port.MEMORY_CATEGORY[0]])),
-                         (port.port_fish, port.OLD_FISH_CFG), (port.port_scopes, port.OLD_SCOPES_MEMORIES),
+        for fn, text in ((port.port_memory, JOIN.join([port.MEMORY_SIGNATURE[0], port.MEMORY_CATEGORY[0], port.MEMORY_SOURCES[0]])),
+                         (port.port_fish, port.OLD_FISH_CFG),
+                         (port.port_scopes, JOIN.join([port.OLD_SCOPES_MEMORIES, port.OLD_SCOPES_ELIGIBLE_CALL[0],
+                                                       port.OLD_SCOPES_ELIGIBLE])),
+                         (port.port_plugin, port.PLUGIN_ELIGIBLE[0]),
                          (port.port_participation, port.NP_WARN[0])):
             with self.assertRaises(ValueError):
                 fn(fn(text))
@@ -95,7 +111,7 @@ class PortTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 port.main([str(root), "--worktree"])
             self.assertEqual(before, {path: path.read_bytes() for path in root.rglob("*") if path.is_file()})
-            # 接点都对得上：全部写入，新增两个模组。
+            # 接点都对得上：全部写入，新增三个模组（含统一的隐私关卡）。
             fake_release(root)
             port.main([str(root), "--worktree"])
             for name in port.ADDED:
@@ -116,6 +132,9 @@ class RealReleaseCopyTests(unittest.TestCase):
             port.main([str(target), "--worktree"])
             for name in port.PATCHED + port.ADDED:
                 subprocess.run(["node", "--check", str(target / name)], check=True)
+            # 统一的隐私关卡：读资料的地方都登记过、出口都经过关卡（新增一条没经过关卡的路，这里就失败）。
+            scan = pathlib.Path(__file__).resolve().parent / "privacy-exits.mjs"
+            subprocess.run(["node", str(scan), "--release", str(target)], check=True)
             with self.assertRaises(ValueError):
                 port.main([str(target), "--worktree"])
 

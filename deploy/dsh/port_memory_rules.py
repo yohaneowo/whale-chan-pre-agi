@@ -23,7 +23,8 @@ once = sp.once
 CRYPTO = ("import { createHash } from 'node:crypto';\n", "import { createHash, randomUUID } from 'node:crypto';\n")
 IMPORTS = ("import { MemoryStore } from './memory.mjs';\n",
            "import { MemoryStore } from './memory.mjs';\n"
-           "import { ChannelVisibility, FOUND_NOTE, MEMORY_MANNERS, NOT_FOUND_NOTE, TOOL_BUDGET, createRecallGate, inWindow, noContent, placeOf, recallPlan } from './recall-rules.mjs';\n"
+           "import { ChannelVisibility, FOUND_NOTE, MEMORY_MANNERS, NOT_FOUND_NOTE, createRecallGate, noContent, recallPlan } from './recall-rules.mjs';\n"
+           "import { PrivacyGate, baseId } from './privacy-gate.mjs';\n"
            "import { NoteBatches, failureKind, linesBasis } from './notes-batches.mjs';\n"
            "import { drawGateFacts } from './studio.mjs';\n")
 
@@ -40,6 +41,16 @@ CTOR = ("\t\tthis.notes = new NotesStore(join(this.root, 'notes'));\n\t\tthis.no
         "\t\tthis.visibility = new ChannelVisibility((path) =>\n"
         "\t\t\tthis.discordRest ? this.discordRest.request('GET', path) : Promise.reject(new Error('no-rest')),\n"
         "\t\t);\n"
+        "\t\t// 统一的隐私关卡（privacy-gate.mjs）：所有资料送进模型或显示出来之前都经过 this.privacy.pass，逐条核对来源。\n"
+        "\t\tthis.privacy = new PrivacyGate({\n"
+        "\t\t\tvisibility: this.visibility,\n"
+        "\t\t\townerIds: this.ownerIds,\n"
+        "\t\t\tledger: () => this.archive?.load() ?? [],\n"
+        "\t\t\t// 删除纪录读不到（没有帐本）：当成删掉了（查不到就不放行）。\n"
+        "\t\t\tdeleted: (records) =>\n"
+        "\t\t\t\tthis.archive ? this.archive.deletedMessageIds(records) : new Set(records.map((row) => row.id)),\n"
+        "\t\t\tnotes: this.notes,\n"
+        "\t\t});\n"
         "\t\tthis.recallPlans = new Map();\n"
         "\t\t// 回忆守门员：这则要不要想起更早的事（同一则只问一次）。\n"
         "\t\tthis.recallGate = createRecallGate(this.ctx);\n"
@@ -48,6 +59,7 @@ CTOR = ("\t\tthis.notes = new NotesStore(join(this.root, 'notes'));\n\t\tthis.no
 # 收到讯息时先把这个服务器的频道可见性载入（之后的同步判断只用快取）。
 ADMIT_WARM = ("\t\tif (message.guild_id) this.lastGuildId = message.guild_id;\n",
               "\t\tif (message.guild_id) this.lastGuildId = message.guild_id;\n"
+              "\t\tthis.visibility.track(message.guild_id);\n"
               "\t\tconst warming = this.visibility.warm(message.guild_id ?? this.lastGuildId);\n"
               "\t\tif (message.guild_id) void warming.then(() => this.visibility.warmChannel(message.channel_id));\n")
 
@@ -86,16 +98,17 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 	}
 
 	// 翻旧事的规则（recall-rules.mjs）：有线索才翻（回忆守门员判断，见 awaitRecall）、先按范围过滤再搜寻、
-	// 平常只翻 6 个月内（提到日期才更早）。
-	// 同一则讯息只算一次：自动想起、长期记忆、人物卡、翻纪录的工具、闸道附上的记忆都用这一份。
+	// 平常只翻 6 个月内（提到日期才更早）。能不能给只问统一的隐私关卡（privacy-gate.mjs 的 this.privacy.pass）。
+	// 同一则讯息只算一次（快取）：自动想起、长期记忆、人物卡、翻纪录的工具、闸道附上的记忆都用这一份的 plan；
+	// 快取里的东西到出口还会再过一次关卡（权限可能刚收紧、讯息可能刚被删）。
 	recallFor(source, now = Date.now()) {
 		const where = this.whereOf(source);
+		const plan = { recall: false, explicit: false, tools: false, queries: [], channels: new Set(), since: now, until: now };
 		const none = {
-			plan: { recall: false, explicit: false, tools: false, queries: [], channels: new Set(), since: now, until: now },
+			plan,
 			where,
+			view: this.privacy.view(where, { purpose: 'recall', plan, rows: new Map() }),
 			related: [],
-			rows: new Map(),
-			admit: () => null,
 			query: '',
 			toolUses: 0,
 		};
@@ -119,20 +132,17 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 	computeRecall(source, where, now, verdict) {
 		const normalize = (text) =>
 			String(this.simplify?.(String(text)) ?? text).toLowerCase();
-		// 原文帐本一轮只读一次；时间以讯息本身为准。删掉的讯息不在里面（出处被删的记忆、人物卡条目都不带）。
-		const rows = new Map();
-		if (this.archive) for (const row of this.archive.load()) rows.set(row.id, row);
 		const plan = recallPlan(source.text, {
 			now,
 			verdict,
-			channels: where.dm ? new Map() : this.visibility.names(where.guildId),
+			// 点名频道：知道的所有服务器的频道名（别的服务器的公开频道也可以提）。
+			channels: where.dm ? new Map() : this.visibility.names(),
 		});
-		const isPublic = (id) => this.visibility.isPublic(id);
-		// 这一则本身不算「以前的事」。
-		const admitRow = (row, current) =>
-			row && row.id !== source.messageId && inWindow(Date.parse(row.t), current)
-				? placeOf(row, where, current, isPublic)
-				: null;
+		// 这一则本身不算「以前的事」（关卡看 plan.self）。
+		plan.self = String(source.messageId);
+		const view = this.privacy.view(where, { purpose: 'recall', plan });
+		// 能不能用只问关卡（范围、出处、6 个月）。
+		const usable = (row) => this.privacy.pass({ type: 'message', row }, view) !== null;
 		// 守门员从前后文推出来的搜寻词（「搞定了沒」→「重灌」）一起拿去找。
 		const query = [source.text, ...plan.queries].filter(Boolean).join(' ');
 		const search = (text, minScore) => {
@@ -146,8 +156,8 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 					excludeId: source.messageId,
 					limit: 4,
 					minScore,
-					// 先按范围过滤再搜寻：别的频道、私讯、6 个月以前的根本不参加比对。
-					filter: (row) => Boolean(admitRow(row, plan)),
+					// 先按范围过滤再搜寻：关卡不放行的根本不参加比对。
+					filter: usable,
 				});
 			} catch {
 				return [];
@@ -157,8 +167,7 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 		if (plan.recall && this.archive && source.text) {
 			// 整句：门槛是照正式帐本（几百则群聊讯息）实测定的。
 			lines = search(source.text, this.config.recallMinScore ?? 9);
-			// 守门员推出来的搜寻词是具体的东西（「包裹」「重灌」）：在范围内（这里、6 个月内）照关键词找原话，
-			// 每个词最多两则（整句放低门槛会把不相干的闲聊也拉进来，所以只放宽这些词）。
+			// 守门员推出来的搜寻词是具体的东西（「包裹」「重灌」）：在范围内照关键词找原话，每个词最多两则。
 			const seen = new Set(lines.map((row) => row.id));
 			for (const word of plan.queries) {
 				let found = [];
@@ -171,7 +180,7 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 						filter: (row) =>
 							!row.bot &&
 							!(row.channel_id === source.channelId && Date.parse(row.t) >= now - 6 * 3600000) &&
-							Boolean(admitRow(row, plan)),
+							usable(row),
 					});
 				} catch {
 					found = [];
@@ -183,102 +192,38 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 					}
 			}
 		}
-		const label = (row) => this.placeLabel(row, where);
+		return { plan, where, view, query, toolUses: 0, related: lines };
+	}
+
+	// 出口用的「看的人」：每次都重读帐本（快取的东西出门前再核对一次删改）。
+	exitView(recall, purpose) {
+		return this.privacy.view(recall?.where, { purpose, plan: recall?.plan });
+	}
+
+	// ingress 的一则（闸道核对过的讯息；id 是 ingress 的键）→ 关卡认得的讯息样子。
+	ingressRow(entry, id) {
 		return {
-			plan,
-			where,
-			rows,
-			query,
-			toolUses: 0,
-			related: lines.map((row) => ({ ...row, from: label(row) })),
-			admit: (row) => (plan.recall || plan.tools ? admitRow(row, plan) : null),
-			label,
+			id: entry?.messageId ?? id,
+			channel_id: entry?.channelId,
+			guild_id: entry?.guildId ?? null,
+			scope: entry?.guildId ? 'group' : 'dm',
+			t: Number.isFinite(entry?.at) ? new Date(entry.at).toISOString() : undefined,
 		};
 	}
 
-	// 别的地方来的要说出来源：#频道名；同一个地方的不标。
-	placeLabel(row, where) {
-		const channel = String(row?.channel_id ?? row?.channelId ?? '');
-		if (row?.scope === 'dm') return '私訊（私下）';
-		if (!channel || channel === where?.channelId) return '';
-		const name =
-			this.visibility.name(channel) ??
-			this.guildOwners.get(`/channels/${channel}`)?.value?.name;
-		return name ? '#' + name : '別的頻道';
-	}
-
-	// 不看线索与时间、只看范围的「看得到吗」（指令的输出、背景整理拿的现有人物卡用）：
-	// 回传 { admit(row), label(row), rows }；where 是这则讯息所在的地方。
-	scopeView(where) {
-		const rows = new Map();
-		if (this.archive) for (const row of this.archive.load()) rows.set(row.id, row);
-		const plan = { recall: true, explicit: true, channels: new Set(), since: -Infinity, until: Infinity };
-		const isPublic = (id) => this.visibility.isPublic(id);
-		return {
-			where,
-			rows,
-			plan,
-			admit: (row) => (where ? placeOf(row, where, plan, isPublic) : null),
-			label: (row) => this.placeLabel(row, where),
-		};
-	}
-
-	// 一条记忆这一轮能不能带：私讯的只回到同一位拥有者的私讯；群聊的看它的出处（原文帐本那则讯息）在哪、什么时候。
-	// 出处一定要在原文帐本里找得到：出处被删掉的、出处不明的旧条目都不带（留在档案里待确认）。
-	// 回传来源标签（同一个地方是空字串），不能带就回 null。
-	recordPlace(record, recall) {
-		const { where, plan } = recall;
-		if (!where || !plan.recall) return null;
-		const id = String(record.messageId ?? '');
-		const row = /^\d{5,25}$/.test(id) ? recall.rows.get(id) : undefined;
-		if (record.scope !== GROUP_SCOPE) {
-			if (!where.dm || record.scope !== 'owner-' + where.authorId) return null;
-			// 私讯的记忆：出处是讯息的，那则讯息还在才带。
-			if (/^\d{5,25}$/.test(id) && !row) return null;
-			return inWindow(Date.parse(record.at), plan) ? '' : null;
-		}
-		// 出处讯息在这条记忆写下之后被改过：记忆可能过时（以现在为准），不带；改过的原话照样可以从帐本想起。
-		if (row?.edited && Date.parse(row.edited) > Date.parse(record.at)) return null;
-		const place = row ? recall.admit(row) : null;
-		return place ? (place === 'here' ? '' : recall.label(row)) : null;
-	}
-
-	// 人物卡的一条：「（私下）」的只在私讯；其余看出处那几则讯息（范围、时间）——每一个出处都要看得到才带，
-	// 有一个出处是这里看不到的（别的服务器、不公开的频道、私讯、已删除）就整条不带。没有出处的不带。
-	noteLabel(line, recall) {
-		if (!recall?.plan.recall) return null;
-		if (this.notes.noteText(line).startsWith('（私下）')) {
-			const day = Date.parse(
-				(/^(\d{4}-\d{2}-\d{2}) /.exec(line)?.[1] ?? '') + 'T12:00:00+08:00',
-			);
-			return recall.where?.dm && inWindow(day, recall.plan) ? '' : null;
-		}
-		const ids = this.notes.noteSources(line);
-		if (!ids.length) return null;
-		const written = Date.parse((/^(\d{4}-\d{2}-\d{2}) /.exec(line)?.[1] ?? '') + 'T23:59:59+08:00');
-		let label = '';
-		for (const id of ids) {
-			const row = recall.rows.get(String(id));
-			// 她自己说过的话不是证据（以前会把自己的错话整理成人物卡）。
-			if (!row || row.bot) return null;
-			if (row.edited && !(Date.parse(row.edited) <= written)) return null;
-			const place = recall.admit(row);
-			if (!place) return null;
-			if (place !== 'here' && !label) label = recall.label(row);
-		}
-		return label;
-	}
-
-	// 人物卡上的名字也分范围：名字记着在哪里出现过（name_places：私讯是 dm，服务器是 g:<id>）。
-	// 群聊只看得到在这个服务器出现过的名字；没有记出处的旧名字在群聊一律不显示。私讯看得到全部。
-	namesVisible(where) {
-		if (!where) return () => false;
-		if (where.dm) return () => true;
-		return (places) => Array.isArray(places) && places.includes('g:' + where.guildId);
+	// 眼前的对话（同一个地方、没被删）：守门员看的前十分钟、在场的人。回传 [讯息 id, ingress 那一则]。
+	liveEntries(source) {
+		const view = this.privacy.view(this.whereOf(source), { purpose: 'live' });
+		return [...this.ingress.entries()].filter(
+			([id, entry]) =>
+				entry === source ||
+				(entry?.channelId === source?.channelId &&
+					this.privacy.pass({ type: 'message', row: this.ingressRow(entry, id), proof: 'gateway' }, view) !== null),
+		);
 	}
 
 	// 翻纪录的工具用：这一轮的来源核对过（sourceForTurn）才有范围；群聊或拥有者私讯没有来源就什么都不翻。
-	// 没绑定的私人会话（不是从 Discord 来的）照旧。
+	// 没绑定的私人会话（主人在主机上自己开的，不是从 Discord 来的、也不会显示在 Discord）照旧。
 	recallScope(agent) {
 		const source = this.sourceForTurn(agent);
 		if (
@@ -290,10 +235,52 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 		return this.recallFor(source);
 	}
 
-	// 每轮自动想起：照翻旧事的规则（recallFor），只有守门员说要翻、而且范围内找得到的才带。失败就不带，不影响聊天。
+	// 每轮自动想起的旧讯息（原话）：出口，每一则都过关卡、标好来源（from）。
 	relatedLines(agent, source) {
 		if (!this.archive || !source?.text) return [];
-		return this.recallFor(source).related;
+		const recall = this.recallFor(source);
+		const view = this.exitView(recall, 'recall');
+		return recall.related.flatMap((row) => {
+			const from = this.privacy.pass({ type: 'message', row }, view);
+			return from === null ? [] : [{ ...row, from }];
+		});
+	}
+
+	// 长期记忆（召回记录）：出口，每一条都过关卡（私讯的只回同一个私讯；每一个出处都核对）。
+	recallMemories(scope, recall, query) {
+		if (!recall?.plan.recall) return [];
+		const view = this.exitView(recall, 'recall');
+		return this.memory.recallAcross(
+			scope === GROUP_SCOPE ? [GROUP_SCOPE] : [scope, GROUP_SCOPE],
+			recall.query || query,
+			Date.now(),
+			(record) => this.privacy.pass({ type: 'record', record }, view),
+		);
+	}
+
+	// 人物卡（条目、名字、站长确认过的长期事实）：出口，一条一条过关卡。
+	cardsText(people, recall, shown) {
+		const view = this.exitView(recall, 'recall');
+		return this.notes.context(people, {
+			admit: (line) => this.privacy.pass({ type: 'note', line }, view),
+			names: (name, card) =>
+				this.privacy.pass({ type: 'name', name, sources: card.meta.name_sources?.[name] }, view) !== null,
+			facts: (line) => this.privacy.pass({ type: 'fact', line, confirmed: true }, view) !== null,
+			shown,
+		});
+	}
+
+	// /記憶 指令的输出也是出口：群组里照范围（scope：这里或公开频道、出处都还在）；
+	// 主人本人在私讯里是关卡唯一的例外（ownerCommand：看得到所有频道的内容，照样标出来源）。
+	commandView(message) {
+		return this.privacy.view(
+			this.whereOf({
+				guildId: message.guild_id ?? null,
+				channelId: message.channel_id,
+				authorId: message.author?.id,
+			}),
+			{ purpose: 'scope', ownerCommand: !message.guild_id },
+		);
 	}
 
 	// 想起的东西带进提示时附的话：找到了怎么用；明确在问却什么都没找到，就说没找到、不要编。
@@ -303,7 +290,7 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 		return recall.plan.explicit ? NOT_FOUND_NOTE : '';
 	}
 
-	// 她要回这则之前：先把频道可见性载好（冷启动的第一则也照规则走），再问回忆守门员这则要不要想起更早的事。
+	// 她要回这则之前：先把频道可见性载好（冷启动的第一则也照规则走；别的服务器的也载），再问回忆守门员。
 	// 同一则只问一次；守门员没判出来就记成 { error }（不自动带旧事，工具开着让聊天模型自己决定）。
 	awaitRecall(source, agent) {
 		if (!source?.messageId) return Promise.resolve();
@@ -319,11 +306,14 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 						handle.unref?.();
 					}),
 				]);
-			if (source.guildId)
-				await bounded(
-					this.visibility.warm(source.guildId).then(() => this.visibility.warmChannel(source.channelId)),
-					3000,
-				);
+			this.visibility.track(source.guildId ?? this.lastGuildId);
+			await bounded(
+				Promise.all([
+					this.visibility.warmAll(),
+					source.guildId ? this.visibility.warmChannel(source.channelId) : undefined,
+				]),
+				3000,
+			);
 			let verdict;
 			if (noContent(source.text)) verdict = { recall: false, explicit: false, queries: [], reason: 'no-content', ms: 0 };
 			else
@@ -349,13 +339,53 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 	}
 
 	// 守门员看的客观事实：叫她的那则（核对过的来源）、被回覆的那则、这则之前十分钟同一个地方的几句（含她自己说的）。
+	// 前十分钟的几句也是出口：只给过了关卡的（同一个地方、没被删）。
 	recallGateFacts(source, agent) {
-		const facts = drawGateFacts(this, agent, source);
+		const ingress = new Map(this.liveEntries(source));
+		const facts = drawGateFacts(Object.create(this, { ingress: { value: ingress } }), agent, source);
 		return { speaker: facts.speaker, text: facts.text, reply: facts.reply, recent: facts.recent };
 	}
 
-	// 闸道：Discord 通知频道、讨论串、角色、服务器有变动时，频道可见性的快取立刻作废
-	// （闸道本来只把讯息事件交给外挂；这里多看一眼，不改外挂）。
+	// 承诺的追问：承诺记录（她当时送出的那则）也过关卡（scope：这里或公开频道、出处还在）。
+	checkedCommitments(recall, source) {
+		const checked = this.commitments.checkedRecall(recall, this.archive);
+		if (!checked?.items?.length) return checked;
+		const view = this.privacy.view(this.whereOf(source), { purpose: 'scope' });
+		const items = checked.items.filter(
+			(item) =>
+				this.privacy.pass(
+					{
+						type: 'message',
+						row: { id: item.id, channel_id: item.channelId, guild_id: item.guildId ?? null, scope: item.guildId ? 'group' : 'dm' },
+						proof: 'discord',
+					},
+					view,
+				) !== null,
+		);
+		return items.length ? { ...checked, items } : { kind: 'missing', items: [] };
+	}
+
+	// 心跳（她主动开口）的素材：也过关卡（live：同一个地方、没被删）。
+	heartbeatAllowed(material, target, destination) {
+		const guildId = destination?.guildId ?? null;
+		const view = this.privacy.view(
+			{ guildId, channelId: target?.channelId, dm: !guildId, authorId: target?.ownerId },
+			{ purpose: 'live' },
+		);
+		return (
+			this.privacy.pass(
+				{
+					type: 'message',
+					row: { id: material?.sourceId ?? material?.id, channel_id: target?.channelId, guild_id: guildId, scope: guildId ? 'group' : 'dm' },
+					proof: 'discord',
+				},
+				view,
+			) !== null
+		);
+	}
+
+	// 闸道：Discord 通知频道、讨论串、角色、服务器有变动，或闸道重新连上（READY／RESUMED／GUILD_CREATE）时，
+	// 频道可见性的快取立刻作废（闸道本来只把讯息事件交给外挂；这里多看一眼，不改外挂）。
 	set gateway(gateway) {
 		this.discordGateway = gateway;
 		if (!gateway || typeof gateway.dispatch !== 'function' || gateway.socialVisibilityWatched) return;
@@ -433,8 +463,9 @@ OLD_CONTEXT = r'''				const scope = this.scopeFor(agent);
 					);
 '''
 NEW_CONTEXT = r'''				const scope = this.scopeFor(agent);
-				// 翻旧事的规则：没有线索就不翻（长期记忆、人物卡、旧讯息都不带）；能翻的只有这一轮看得到的范围。
+				// 翻旧事的规则：没有线索就不翻（长期记忆、人物卡、旧讯息都不带）；能给的只有关卡放行的（this.privacy.pass）。
 				// 群聊只找群聊的记忆（私讯的一律看不到）；拥有者私讯找自己的私讯与公开频道的。
+				// 没绑定的私人会话（主人在主机上自己开的，不经过 Discord）照旧。
 				const bound =
 					scope === GROUP_SCOPE || scope.startsWith('owner-');
 				const recall = this.recallFor(
@@ -445,14 +476,9 @@ NEW_CONTEXT = r'''				const scope = this.scopeFor(agent);
 				);
 				let memories = [];
 				try {
-					if (!bound) memories = this.memory.recallAcross([scope], query);
-					else if (recall.plan.recall)
-						memories = this.memory.recallAcross(
-							scope === GROUP_SCOPE ? [GROUP_SCOPE] : [scope, GROUP_SCOPE],
-							recall.query || query,
-							Date.now(),
-							(record) => this.recordPlace(record, recall),
-						);
+					memories = bound
+						? this.recallMemories(scope, recall, query)
+						: this.memory.recallAcross([scope], query);
 				} catch {
 					/* 记忆损坏时不猜测，原档保留供维护。 */
 				}
@@ -523,17 +549,8 @@ NEW_GROUP_SIGNATURE = r'''	groupContext(source, memories, people = [], related =
 		let notes = '';
 		let cards = 0;
 		try {
-			// 人物卡：只带这一轮看得到的条目（「私下」的不带、别的频道的标来源），见 noteLabel。
-			notes = this.notes.context(
-				people,
-				recall
-					? {
-							admit: (line) => this.noteLabel(line, recall),
-							names: this.namesVisible(recall.where),
-							shown: (count) => (cards = count),
-						}
-					: { admit: () => null, names: () => false },
-			);
+			// 人物卡：一条一条过关卡（cardsText）；别的频道来的标来源。
+			notes = this.cardsText(people, recall, (count) => (cards = count));
 		} catch {
 			/* 人物卡读不到就不带。 */
 		}
@@ -621,9 +638,9 @@ NEW_CONSOLIDATE = r'''	// 背景整理：把一段对话交给模型挑出值得
 		);
 	}
 
-	// 这批讯息在哪个频道（重试前核对删除要用）。
+	// 这批讯息在哪个频道（重试前核对删除要用）。编辑事件的 id「原讯息:editN」换回原讯息 id。
 	noteWhere(lines) {
-		const ids = new Set(lines.map((line) => String(line.id ?? '')));
+		const ids = new Set(lines.map((line) => baseId(line.id)));
 		try {
 			const row = this.archive?.load().find((entry) => ids.has(entry.id));
 			return row ? { channelId: row.channel_id, guildId: row.guild_id ?? null } : undefined;
@@ -632,13 +649,14 @@ NEW_CONSOLIDATE = r'''	// 背景整理：把一段对话交给模型挑出值得
 		}
 	}
 
-	// 每次要整理（第一次与每次重试）之前再看一次原文帐本：删掉的讯息不整理，改过的用改过的字。
+	// 要整理（第一次、每次重试）之前，与要写入之前，都再看一次原文帐本：删掉的讯息不整理，改过的用改过的字。
+	// 编辑事件那一行（id「原讯息:editN」）照原讯息处理：原讯息删了它也删，原讯息改过就用现在的字。
 	// 删掉的只认帐本里明确的删除纪录（这批所在的频道）；帐本里没有的讯息照原样留着（对不上帐本时，
-	// 不能把整批当成删掉默默不整理）。回传 { lines, gone }。
+	// 不能把整批当成删掉默默不整理）。回传 { lines, gone }（gone 是原讯息 id）。
 	reviseNoteLines(batch) {
-		const ids = batch.lines
-			.map((line) => String(line.id ?? ''))
-			.filter((id) => /^\d{5,25}$/.test(id));
+		const ids = [
+			...new Set(batch.lines.map((line) => baseId(line.id)).filter((id) => /^\d{5,25}$/.test(id))),
+		];
 		if (!this.archive || !ids.length) return { lines: batch.lines, gone: new Set() };
 		const wanted = new Set(ids);
 		const current = new Map(
@@ -659,7 +677,7 @@ NEW_CONSOLIDATE = r'''	// 背景整理：把一段对话交给模型挑出值得
 					)
 				: new Set();
 		const lines = batch.lines.flatMap((line) => {
-			const id = String(line.id ?? '');
+			const id = baseId(line.id);
 			if (gone.has(id)) return [];
 			const row = current.get(id);
 			return [row?.edited ? { ...line, text: row.content } : line];
@@ -689,12 +707,17 @@ NEW_CONSOLIDATE = r'''	// 背景整理：把一段对话交给模型挑出值得
 						: `${line.name}（id:${line.speaker}）：${line.text}`),
 			)
 			.join('\n');
-		// 现有人物卡（给模型避免重复）：只带这批所在的地方看得到的条目与名字——群聊的整理拿不到私下的条目、
-		// 不公开频道或别的服务器的条目、只在私讯出现过的名字（以前整张卡都带，私下的事会被写进群聊的日记）。
-		const view = this.scopeView(where);
+		// 现有人物卡（给模型避免重复）也是出口：条目与名字一条一条过关卡（scope：这批所在的地方看得到的）——
+		// 群聊的整理拿不到私下的条目、不公开频道的条目、只在私讯或不公开频道出现过的名字。
+		const view = this.privacy.view(where, { purpose: 'scope' });
 		const cards = this.notes.context(
 			[...speakers].map(([id, name]) => ({ id, name })),
-			{ admit: (line) => this.noteLabel(line, view), names: this.namesVisible(where) },
+			{
+				admit: (line) => this.privacy.pass({ type: 'note', line }, view),
+				names: (name, card) =>
+					this.privacy.pass({ type: 'name', name, sources: card.meta.name_sources?.[name] }, view) !== null,
+				facts: (line) => this.privacy.pass({ type: 'fact', line, confirmed: true }, view) !== null,
+			},
 		);
 		const selection = (() => {
 			try {
@@ -748,24 +771,26 @@ NEW_CONSOLIDATE = r'''	// 背景整理：把一段对话交给模型挑出值得
 		try {
 			const personal = batch.personal;
 			// 每次都先核对删改（排队的时候也可能被改、被删）。
-			const { lines, gone } = this.reviseNoteLines(batch);
-			const basis = linesBasis(lines);
-			const speakers = new Map(
-				lines
-					.filter((line) => line.role === 'user' && line.speaker)
-					.map((line) => [String(line.speaker), line.name]),
-			);
+			let { lines, gone } = this.reviseNoteLines(batch);
+			let basis = linesBasis(lines);
+			const speakersOf = (rows) =>
+				new Map(
+					rows
+						.filter((line) => line.role === 'user' && line.speaker)
+						.map((line) => [String(line.speaker), line.name]),
+				);
+			let speakers = speakersOf(lines);
 			if (!speakers.size) {
 				this.noteBatches.finish(batch);
 				return { skipped: true };
 			}
-			// 出处只认群友说的那几行：她自己说的话不是证据（以前会把她的错话当成人物卡的出处）。
-			const sourceIds = (numbers) => [
+			// 出处只认群友说的那几行（她自己说的话不是证据），编辑事件那一行算原讯息。
+			const sourceIds = (numbers, rows) => [
 				...new Set(
 					numbers
-						.map((number) => lines[number - 1])
+						.map((number) => rows[number - 1])
 						.filter((line) => line?.role === 'user')
-						.map((line) => String(line.id ?? ''))
+						.map((line) => baseId(line.id))
 						.filter((id) => /^\d{5,25}$/.test(id)),
 				),
 			];
@@ -776,34 +801,49 @@ NEW_CONSOLIDATE = r'''	// 背景整理：把一段对话交给模型挑出值得
 				batch.step.result && (batch.step.basis ?? linesBasis(batch.lines)) === basis
 					? batch.step.result
 					: undefined;
-			if (!result) {
-				stage = 'model';
-				const { text, cut } = await this.consolidationText(lines, batch.place, speakers, where);
-				stage = 'parse';
-				let parsed;
-				try {
-					parsed = parseConsolidation(text, new Set(speakers.keys()));
-				} catch (error) {
-					throw Object.assign(error, { kind: cut ? 'cut-json' : 'bad-json' });
+			// 模型整理要几秒：整理途中被删、被改的，写入之前再核对一次；变了就照现在的文字重来（最多两次，再变就留到下次）。
+			for (let round = 0; ; round++) {
+				if (!result) {
+					stage = 'model';
+					const { text, cut } = await this.consolidationText(lines, batch.place, speakers, where);
+					stage = 'parse';
+					let parsed;
+					try {
+						parsed = parseConsolidation(text, new Set(speakers.keys()));
+					} catch (error) {
+						throw Object.assign(error, { kind: cut ? 'cut-json' : 'bad-json' });
+					}
+					const rows = lines;
+					result = {
+						people: parsed.people.map((person) => ({
+							...person,
+							notes: person.notes.map((note) => ({ ...note, src: sourceIds(note.src, rows) })),
+						})),
+						journal: parsed.journal.map((entry) => ({ ...entry, src: sourceIds(entry.src, rows) })),
+						facts: parsed.facts.map((entry) => ({ ...entry, src: sourceIds(entry.src, rows) })),
+					};
+					stage = 'save';
+					this.noteBatches.mark(batch, { result, basis });
 				}
-				result = {
-					people: parsed.people.map((person) => ({
-						...person,
-						notes: person.notes.map((note) => ({ ...note, src: sourceIds(note.src) })),
-					})),
-					journal: parsed.journal.map((entry) => ({ ...entry, src: sourceIds(entry.src) })),
-					facts: parsed.facts.map((entry) => ({ ...entry, src: sourceIds(entry.src) })),
-				};
-				stage = 'save';
-				this.noteBatches.mark(batch, { result, basis });
+				stage = 'prepare';
+				const again = this.reviseNoteLines(batch);
+				if (linesBasis(again.lines) === basis) break;
+				({ lines, gone } = again);
+				basis = linesBasis(lines);
+				speakers = speakersOf(lines);
+				result = undefined;
+				if (!speakers.size) {
+					this.noteBatches.finish(batch);
+					return { skipped: true };
+				}
+				if (round >= 1)
+					throw Object.assign(new Error('changed'), { kind: 'lines-changed' });
 			}
-			// 重试时出处全被删掉的条目不写（有出处的才算）。
-			const alive = (entry) => !entry.src?.length || entry.src.some((id) => !gone.has(id));
+			// 出处被删掉的条目不写（有一个出处被删就不写：内容来自全部出处）。
+			const alive = (entry) => !entry.src?.length || entry.src.every((id) => !gone.has(id));
 			stage = 'write';
 			const now = Date.now();
 			const scope = personal && owner ? 'owner-' + owner : GROUP_SCOPE;
-			// 名字记下在哪里出现过（私讯是 dm，服务器是 g:<id>），群聊只显示在这个服务器出现过的名字。
-			const namePlace = personal ? 'dm' : where?.guildId ? 'g:' + where.guildId : undefined;
 			const wanted = new Set(
 				result.people.flatMap((person) => person.notes.flatMap((note) => note.src ?? [])),
 			);
@@ -825,24 +865,33 @@ NEW_CONSOLIDATE = r'''	// 背景整理：把一段对话交给模型挑出值得
 						: person.notes
 				).filter(alive);
 				const name = person.name || speakers.get(person.id);
-				const added = this.notes.updateCard(person.id, name, notes, now, { place: namePlace });
-				// 召回记录的来源用这条的第一个出处（原文帐本的讯息 id），带上它的频道。
-				const sourceOf = (text) =>
-					notes.find((note) => String(note.text).replace(/\s+/g, ' ').trim() === text)
-						?.src?.[0];
-				for (const note of added)
+				// 名字记下是在哪几则讯息看到的（这个人在这批里说的话，原讯息 id）：关卡核对那几则这里看不看得到。
+				const nameSources = [
+					...new Set(
+						lines
+							.filter((line) => line.role === 'user' && String(line.speaker) === person.id)
+							.map((line) => baseId(line.id))
+							.filter((id) => /^\d{5,25}$/.test(id) && !gone.has(id)),
+					),
+				];
+				const added = this.notes.updateCard(person.id, name, notes, now, { sources: nameSources });
+				const noteOf = (text) =>
+					notes.find((note) => String(note.text).replace(/\s+/g, ' ').trim() === text);
+				for (const text of added)
 					try {
-						const src = sourceOf(note);
-						const row = src ? rows.get(src) : undefined;
+						// 召回记录保留这条的全部出处（关卡每一个都核对）；频道用第一个出处的。
+						const src = noteOf(text)?.src ?? [];
+						const row = src[0] ? rows.get(src[0]) : undefined;
 						this.memory.remember(
 							scope,
 							{
 								authorId: person.id,
 								authorName: name,
-								messageId: src ?? 'consolidated',
+								messageId: src[0] ?? 'consolidated',
+								sources: src,
 								...(row ? { channelId: row.channel_id, guildId: row.guild_id ?? undefined } : {}),
 							},
-							{ text: note, kind: 'event', importance: 0.6 },
+							{ text, kind: 'event', importance: 0.6 },
 							now,
 						);
 					} catch {
@@ -856,7 +905,15 @@ NEW_CONSOLIDATE = r'''	// 背景整理：把一段对话交给模型挑出值得
 			}
 			const journal = result.journal.filter(alive);
 			if (!batch.step.journal) {
-				this.notes.addJournal(journal, personal ? '私訊（私下）' : batch.place, now);
+				// 日记要能重试不重复：先记下写在哪一天、每条的编号，再写；写完、记检查点之间失败，重试看到编号已经在就不写。
+				if (!batch.step.journalAt) {
+					stage = 'save';
+					this.noteBatches.mark(batch, { journalAt: now });
+					stage = 'write';
+				}
+				this.notes.addJournal(journal, personal ? '私訊（私下）' : batch.place, batch.step.journalAt, {
+					key: batch.id,
+				});
 				stage = 'save';
 				this.noteBatches.mark(batch, { journal: true });
 				stage = 'write';
@@ -899,14 +956,37 @@ OLD_PREPARE = ("\t\trenameSync(temporary, this.scopePath);\n\t\tthis.mount(agent
 OLD_INBOX = ("\t\t\tif (id && this.ingress.has(id))\n\t\t\t\tthis.turns.set(agent.id, this.ingress.get(id));\n",
              "\t\t\tif (id && this.ingress.has(id)) {\n\t\t\t\tthis.turns.set(agent.id, this.ingress.get(id));\n"
              "\t\t\t\tif (!this.studios.has(agent.id)) void this.awaitRecall(this.ingress.get(id), agent);\n\t\t\t}\n")
-# 在场的人带上他在这里用的名字（人物卡的名字分范围以后，标题用这个）。
-OLD_SPEAKERS = ("\t\treturn ids.map((id) => ({ id }));\n\t}\n",
-                "\t\tconst names = new Map();\n"
-                "\t\tfor (const entry of this.ingress.values())\n"
-                "\t\t\tif (entry.channelId === source.channelId && entry.authorName) names.set(entry.authorId, entry.authorName);\n"
-                "\t\treturn ids.map((id) => ({ id, name: names.get(id) }));\n\t}\n")
+# 在场的人（近期旁听）：同频道最近说话的人与他在这里用的名字，也是出口——只认过了关卡的讯息（live：同一个地方、没被删）。
+OLD_SPEAKERS = ("""	recentSpeakers(source) {
+		if (!source?.channelId) return [];
+		const ids = [source.authorId];
+		for (const entry of [...this.ingress.values()].reverse().slice(0, 200))
+			if (
+				entry.channelId === source.channelId &&
+				!ids.includes(entry.authorId)
+			) {
+				ids.push(entry.authorId);
+				if (ids.length >= 4) break;
+			}
+		return ids.map((id) => ({ id }));
+	}
+""", """	recentSpeakers(source) {
+		if (!source?.channelId) return [];
+		const live = this.liveEntries(source).map(([, entry]) => entry);
+		const ids = [source.authorId];
+		for (const entry of [...live].reverse().slice(0, 200))
+			if (!ids.includes(entry.authorId)) {
+				ids.push(entry.authorId);
+				if (ids.length >= 4) break;
+			}
+		const names = new Map();
+		for (const entry of live) if (entry.authorName) names.set(entry.authorId, entry.authorName);
+		return ids.map((id) => ({ id, name: names.get(id) }));
+	}
+""")
 
-# ---- /記憶 指令：输出也照同一套范围规则。群组里只显示这个群组看得到的；私下的条目、全部内容只在私讯看 ----
+# ---- /記憶 指令：输出也是出口，一条一条过关卡（commandView）。群组里只显示这里看得到的；
+# 主人本人在私讯里看得到所有频道（含不公开的）的内容——关卡唯一的例外（主人 2026-11-29 的决定）。
 OLD_CONTROL_PERSON = r"""			const card = id ? this.notes.card(id) : undefined;
 			await reply(
 				card?.notes.length
@@ -921,23 +1001,21 @@ OLD_CONTROL_PERSON = r"""			const card = id ? this.notes.card(id) : undefined;
 		}
 """
 NEW_CONTROL_PERSON = r"""			const card = id ? this.notes.card(id) : undefined;
-			// 群组里：只列这个频道看得到的条目（私下的、不公开频道、别的服务器、出处不明的不列）与在这个服务器出现过的名字。
-			const view = message.guild_id ? this.scopeView(this.whereOf(this.ingress.get(message.id))) : undefined;
-			const lines = view
-				? (card?.notes ?? []).filter((line) => this.noteLabel(line, view) !== null)
-				: (card?.notes ?? []);
-			const seen = view ? this.namesVisible(view.where) : () => true;
-			const names = (card?.meta.names ?? []).filter((name) => seen(card.meta.name_places?.[name]));
+			const view = this.commandView(message);
+			const lines = (card?.notes ?? []).flatMap((line) => {
+				const from = this.privacy.pass({ type: 'note', line }, view);
+				return from === null ? [] : ['- ' + line + (from ? `（${from}）` : '')];
+			});
+			const names = (card?.meta.names ?? []).filter(
+				(name) => this.privacy.pass({ type: 'name', name, sources: card.meta.name_sources?.[name] }, view) !== null,
+			);
 			await reply(
 				lines.length
 					? `${names.join('、') || id}（${id}）\n` +
-							lines
-								.slice(-20)
-								.map((line) => '- ' + line)
-								.join('\n') +
-							(view && lines.length < card.notes.length ? '\n（只列这里看得到的；完整的请私讯我查）' : '')
-					: card?.notes.length && view
-						? '这里没有看得到的条目；完整的请私讯我查。'
+							lines.slice(-20).join('\n') +
+							(lines.length < card.notes.length ? '\n（只列这里看得到的；完整的请主人私讯我查）' : '')
+					: card?.notes.length
+						? '这里没有看得到的条目；完整的请主人私讯我查。'
 						: '还没有这个人的人物卡。',
 			);
 			return true;
@@ -945,12 +1023,13 @@ NEW_CONTROL_PERSON = r"""			const card = id ? this.notes.card(id) : undefined;
 """
 OLD_CONTROL_FACTS = r"""			const { facts, pending } = this.notes.facts();
 			await reply("""
-NEW_CONTROL_FACTS = r"""			const { facts, pending: proposed } = this.notes.facts();
-			// 待确认的提议是从聊天整理来的：群组里只列出处都看得到的。
-			const view = message.guild_id ? this.scopeView(this.whereOf(this.ingress.get(message.id))) : undefined;
-			const pending = view
-				? proposed.filter((line) => this.noteLabel(line, view) !== null)
-				: proposed;
+NEW_CONTROL_FACTS = r"""			const { facts: confirmed, pending: proposed } = this.notes.facts();
+			// 站长确认过的事实照样列；待确认的提议是从聊天整理来的，一条一条过关卡。
+			const view = this.commandView(message);
+			const facts = confirmed.filter(
+				(line) => this.privacy.pass({ type: 'fact', line, confirmed: true }, view) !== null,
+			);
+			const pending = proposed.filter((line) => this.privacy.pass({ type: 'note', line }, view) !== null);
 			await reply("""
 OLD_CONTROL_LIST = r"""		const query = command.replace(/^(?:查|查询|查詢)\s*/, '');
 		// 私讯里查得到两边的记忆；在群里只查群聊的，免得把私下的事列在群里。
@@ -967,10 +1046,10 @@ OLD_CONTROL_LIST = r"""		const query = command.replace(/^(?:查|查询|查詢)\s
 					.slice(-8);
 """
 NEW_CONTROL_LIST = r"""		const query = command.replace(/^(?:查|查询|查詢)\s*/, '');
-		// 私讯里查得到两边的全部记忆；在群里只查群聊的，而且只列这个频道看得到的（出处在这里或公开频道、出处还在）。
+		// 在群里只查群聊的，而且每一条都过关卡（出处在这里或公开频道、全部出处都还在）；主人本人在私讯里看得到全部。
 		const scopes = message.guild_id ? [scope] : this.memoryScopes(scope);
-		const view = message.guild_id ? this.scopeView(this.whereOf(this.ingress.get(message.id))) : undefined;
-		const place = view ? (record) => this.recordPlace(record, view) : undefined;
+		const view = this.commandView(message);
+		const place = (record) => this.privacy.pass({ type: 'record', record }, view);
 		const records = query
 			? this.memory.recallAcross(scopes, query, Date.now(), place)
 			: scopes
@@ -979,10 +1058,63 @@ NEW_CONTROL_LIST = r"""		const query = command.replace(/^(?:查|查询|查詢)\s
 							.active(from)
 							.map((record) => ({ ...record, scope: from })),
 					)
-					.filter((record) => !place || place(record) !== null)
+					.filter((record) => place(record) !== null)
 					.sort((a, b) => a.at.localeCompare(b.at))
 					.slice(-8);
 """
+
+# ---- 其他出口：承诺的追问、心跳素材、压缩摘要，也都过统一的隐私关卡 ----
+COMMIT_SOURCE = ("\t\t\tcommitmentRecall: this.commitments.checkedRecall(\n\t\t\t\tsource.commitmentRecall,\n\t\t\t\tthis.archive,\n\t\t\t),\n",
+                 "\t\t\tcommitmentRecall: this.checkedCommitments(source.commitmentRecall, source),\n")
+COMMIT_CONTEXT = ("\t\t\t\t\t\t\t\t? this.commitments.checkedRecall(\n\t\t\t\t\t\t\t\t\t\tsource.commitmentRecall,\n\t\t\t\t\t\t\t\t\t\tthis.archive,\n\t\t\t\t\t\t\t\t\t)\n",
+                  "\t\t\t\t\t\t\t\t? this.checkedCommitments(source.commitmentRecall, source)\n")
+OLD_HEARTBEAT = r"""	async heartbeatMaterial(target, destination, signal, used) {
+		const commitment = await this.commitments.heartbeatMaterial(target, destination, this.archive,
+			(path) => this.discordRest.request('GET', path, undefined, undefined, signal), used);
+		return commitment ?? await this.heartbeatChat?.select(target, destination, signal, used);
+	}
+
+	async validHeartbeatMaterial(material, target, destination, signal) {
+		if (material.kind === 'chat') return Boolean(await this.heartbeatChat?.check(material, target, destination, signal));
+		return this.commitments.validHeartbeatMaterial(material, target, destination, this.archive);
+	}
+"""
+NEW_HEARTBEAT = r"""	// 心跳（她主动开口）的素材也是出口：挑出来、交付之前都过统一的隐私关卡（heartbeatAllowed）。
+	async heartbeatMaterial(target, destination, signal, used) {
+		const commitment = await this.commitments.heartbeatMaterial(target, destination, this.archive,
+			(path) => this.discordRest.request('GET', path, undefined, undefined, signal), used);
+		const material = commitment ?? await this.heartbeatChat?.select(target, destination, signal, used);
+		return material && this.heartbeatAllowed(material, target, destination) ? material : null;
+	}
+
+	async validHeartbeatMaterial(material, target, destination, signal) {
+		const valid = material.kind === 'chat'
+			? Boolean(await this.heartbeatChat?.check(material, target, destination, signal))
+			: this.commitments.validHeartbeatMaterial(material, target, destination, this.archive);
+		return Boolean(valid) && this.heartbeatAllowed(material, target, destination);
+	}
+"""
+STREAM = ("\tasync *stream(options, next) {\n\t\tif (this.heartbeatDm?.blockModel(options)) {\n",
+          "\tasync *stream(options, next) {\n"
+          "\t\t// 压缩摘要也是出口：要摘要的那段对话先过统一的隐私关卡（现在核对不过的 Discord 讯息、翻纪录工具的输出不放进摘要）。\n"
+          "\t\tif (options?.purpose === 'compaction' && Array.isArray(options.messages))\n"
+          "\t\t\toptions.messages = this.privacy.compaction(options.messages);\n"
+          "\t\tif (this.heartbeatDm?.blockModel(options)) {\n")
+
+# 认得的图（「這張圖 11/24 在 #某频道出現過（某人傳的）」）也是出口：以前出现的那一次要过统一的隐私关卡（scope：
+# 这里或公开频道、那则讯息还在），不然群聊会说出不公开频道、别的地方的图与传图的人。
+IMAGE_GATE = ("\t\tlabel: (channelId) => runtime.channelLabel(channelId),\n\t\ttimeZone: process.env.BOT_TIMEZONE || 'Asia/Taipei',\n\t});\n\t// 启动后",
+              "\t\tlabel: (channelId) => runtime.channelLabel(channelId),\n\t\ttimeZone: process.env.BOT_TIMEZONE || 'Asia/Taipei',\n\t});\n"
+              "\t// 认得的图：只认这里看得到的那一次（统一的隐私关卡；讯息不在 ingress、帐本里查不到就不认）。\n"
+              "\tconst imageMatch = runtime.imageMemory.match;\n"
+              "\truntime.imageMemory.match = function (hash, id, scope) {\n"
+              "\t\tconst view = runtime.privacy.view(runtime.whereOf(runtime.ingress.get(String(id))), { purpose: 'scope' });\n"
+              "\t\tconst entries = this.entries.filter(\n"
+              "\t\t\t(seen) => runtime.privacy.pass({ type: 'message', row: { id: seen.id } }, view) !== null,\n"
+              "\t\t);\n"
+              "\t\treturn imageMatch.call({ ...this, entries }, hash, id, scope);\n"
+              "\t};\n"
+              "\t// 启动后")
 
 # ---- dsh-social-runtime/memory.mjs：整理出的笔记都当「事件」（用到才找），只有标了 pinned 的才常驻；
 # 召回先按范围过滤（place 回传来源标签，null 就不参加）。
@@ -991,18 +1123,27 @@ MEMORY_SIGNATURE = ("\trecallAcross(scopes, query, now = Date.now()) {\n\t\tcons
                     "\t\t\t// 先按范围过滤再找：place 回传来源标签（同一个地方是空字串），null 就不参加。\n"
                     "\t\t\t.flatMap((record) => {\n\t\t\t\tif (!place) return [record];\n\t\t\t\tconst from = place(record);\n"
                     "\t\t\t\treturn from === null || from === undefined ? [] : [{ ...record, from }];\n\t\t\t});\n")
+# 召回记录保留全部出处（sources）：关卡每一个都核对（以前只存第一个，删掉第二个出处还会被列出来）。
+MEMORY_SOURCES = ("\t\t\t\t...(source.guildId ? { guildId: source.guildId } : {}),\n",
+                  "\t\t\t\t...(source.guildId ? { guildId: source.guildId } : {}),\n"
+                  "\t\t\t\t...(Array.isArray(source.sources) && source.sources.length\n"
+                  "\t\t\t\t\t? { sources: [...new Set(source.sources.map(String))].slice(0, 6) }\n"
+                  "\t\t\t\t\t: {}),\n")
 MEMORY_CATEGORY = ("\t\t\tcategory: record.kind === 'fact' ? 'stable_profile' : 'event',\n",
                    "\t\t\t// 只有站长确认、可以公开的少量设定（pinned）才常驻；一般整理笔记（含旧的「事实」）都是事件，用到才找。\n"
                    "\t\t\tcategory: record.pinned === true ? 'stable_profile' : 'event',\n")
 
-# ---- dsh-social-runtime/notes.mjs：人物卡只带这一轮看得到的条目 ----
-OLD_NOTES_CONTEXT = r'''	context(people) {
+# ---- dsh-social-runtime/notes.mjs：人物卡、名字、长期事实一条一条交给呼叫端的关卡（admit／names／facts）----
+OLD_NOTES_CONTEXT = r"""	context(people) {
 		const parts = [];
-'''
-NEW_NOTES_CONTEXT = r'''	// admit(line)：这一条能不能带（回传来源标签，同一个地方是空字串；null 就不带）；没给就照旧全带。
-	// names(places)：这个名字（name_places 记的出处）能不能显示；没给就照旧全显示。标题用看得到的最新名字，
-	// 都看不到就用呼叫端给的、他在这里用的名字（people 的 name），再没有就用 id。
-	context(people, { admit, shown, names } = {}) {
+		const { facts } = this.facts();
+"""
+NEW_NOTES_CONTEXT = r"""	// 每一条带不带都由呼叫端决定（统一的隐私关卡）：
+	//   admit(line)：人物卡这一条（回传来源标签，同一个地方是空字串；null 就不带）；
+	//   names(name, card)：这个名字能不能显示（name_sources 记着在哪几则讯息看到的）；
+	//   facts(line)：这条长期事实能不能带。没给就照旧全带（维护工具用）。
+	// 标题用看得到的最新名字，都看不到就用呼叫端给的、他在这里用的名字（people 的 name），再没有就用 id。
+	context(people, { admit, shown, names, facts: fact } = {}) {
 		const parts = [];
 		const lines = (card) =>
 			admit
@@ -1013,8 +1154,9 @@ NEW_NOTES_CONTEXT = r'''	// admit(line)：这一条能不能带（回传来源�
 							: ['- ' + this.cite(line) + (from ? `（在 ${from} 聽到的）` : '')];
 					})
 				: card.notes.map((line) => '- ' + this.cite(line));
-'''
-OLD_NOTES_CARDS = r'''		const cards = people
+		const facts = this.facts().facts.filter((line) => !fact || fact(line));
+"""
+OLD_NOTES_CARDS = r"""		const cards = people
 			.filter(({ id }) => ID.test(String(id)))
 			.map(({ id }) => ({ id, ...this.card(id) }))
 			.filter((card) => card.notes.length)
@@ -1027,17 +1169,15 @@ OLD_NOTES_CARDS = r'''		const cards = people
 						.map((line) => '- ' + this.cite(line))
 						.join('\n'),
 			);
-'''
-NEW_NOTES_CARDS = r'''		const cards = people
+"""
+NEW_NOTES_CARDS = r"""		const cards = people
 			.filter(({ id }) => ID.test(String(id)))
 			.map(({ id, name }) => ({ id, here: name, ...this.card(id) }))
 			.map((card) => ({ ...card, lines: lines(card) }))
 			.filter((card) => card.lines.length)
 			.slice(0, 4)
 			.map((card) => {
-				const seen = (card.meta.names ?? []).filter(
-					(name) => !names || names(card.meta.name_places?.[name]),
-				);
+				const seen = (card.meta.names ?? []).filter((name) => !names || names(name, card));
 				// 标题带 id：两个同名的人（名字分范围以后更常见）也分得开。
 				const title = seen.at(-1) ?? card.here ?? card.id;
 				return (
@@ -1046,9 +1186,9 @@ NEW_NOTES_CARDS = r'''		const cards = people
 				);
 			});
 		shown?.(cards.length);
-'''
+"""
 
-# 名字记下在哪里出现过（name_places：{ 名字: ['dm' | 'g:<服务器 id>'] }），旧的名字没有出处。
+# 名字记下在哪几则讯息看到的（name_sources：{ 名字: [原文帐本的讯息 id] }，最多留 8 则），关卡照这几则核对；旧的名字没有出处。
 OLD_NOTES_UPDATE = r"""	updateCard(id, name, notes, now) {
 		const { meta, notes: existing } = this.card(id);
 		const day = this.day(now);
@@ -1056,25 +1196,76 @@ OLD_NOTES_UPDATE = r"""	updateCard(id, name, notes, now) {
 			Boolean,
 		);
 """
-NEW_NOTES_UPDATE = r"""	// place：这个名字是在哪里看到的（'dm' 或 'g:<服务器 id>'），记进 name_places，群聊只显示在那个服务器出现过的名字。
-	updateCard(id, name, notes, now, { place } = {}) {
+NEW_NOTES_UPDATE = r"""	// sources：这个名字是在哪几则讯息看到的（原文帐本的讯息 id）。
+	updateCard(id, name, notes, now, { sources: seenIn = [] } = {}) {
 		const { meta, notes: existing } = this.card(id);
 		const day = this.day(now);
 		const named = clean(name, 40);
 		const names = [...new Set([...(meta.names ?? []), named])].filter(
 			Boolean,
 		);
-		const places = { ...(meta.name_places ?? {}) };
-		if (named && place)
-			places[named] = [...new Set([...(places[named] ?? []), place])];
+		const nameSources = { ...(meta.name_sources ?? {}) };
+		const fresh = (Array.isArray(seenIn) ? seenIn : []).map(String).filter((value) => ID.test(value));
+		if (named && fresh.length)
+			nameSources[named] = [...new Set([...(nameSources[named] ?? []), ...fresh])].slice(-8);
 """
 OLD_NOTES_HEADER = r"""			`names: ${JSON.stringify(names)}`,
 """
 NEW_NOTES_HEADER = r"""			`names: ${JSON.stringify(names)}`,
-			...(Object.keys(places).length
-				? [`name_places: ${JSON.stringify(places)}`]
+			...(Object.keys(nameSources).length
+				? [`name_sources: ${JSON.stringify(nameSources)}`]
 				: []),
 """
+# 日记重试不重复：key（批次编号）＋第几条做成固定的编号，已经写进那天日记的不再写。
+OLD_NOTES_JOURNAL = r"""	addJournal(entries, place, now) {
+		if (!entries.length) return;
+		const day = this.day(now);
+		const path = join(this.root, 'journal', day + '.md');
+		const content =
+			this.read(path) ||
+			`---\ndate: ${JSON.stringify(day)}\n---\n\n# ${day}\n\n`;
+		this.write(
+			path,
+			content +
+				entries
+					.map(
+						(entry) =>
+							`- ${this.clock(now)}${place ? ' ' + place : ''}：${entry.text ?? entry}${sources(entry.src)} ^j${randomUUID().slice(0, 8)}`,
+					)
+					.join('\n') +
+				'\n',
+		);
+	}
+"""
+NEW_NOTES_JOURNAL = r"""	addJournal(entries, place, now, { key } = {}) {
+		if (!entries.length) return;
+		const day = this.day(now);
+		const path = join(this.root, 'journal', day + '.md');
+		const content =
+			this.read(path) ||
+			`---\ndate: ${JSON.stringify(day)}\n---\n\n# ${day}\n\n`;
+		const mark = (index) =>
+			key
+				? 'j' + createHash('sha256').update(`${key}:${index}`).digest('hex').slice(0, 12)
+				: 'j' + randomUUID().slice(0, 8);
+		const fresh = entries
+			.map((entry, index) => ({ entry, id: mark(index) }))
+			.filter(({ id }) => !content.includes(` ^${id}\n`));
+		if (!fresh.length) return;
+		this.write(
+			path,
+			content +
+				fresh
+					.map(
+						({ entry, id }) =>
+							`- ${this.clock(now)}${place ? ' ' + place : ''}：${entry.text ?? entry}${sources(entry.src)} ^${id}`,
+					)
+					.join('\n') +
+				'\n',
+		);
+	}
+"""
+NOTES_CRYPTO = ("import { randomUUID } from 'node:crypto';\n", "import { createHash, randomUUID } from 'node:crypto';\n")
 
 # ---- dsh-social-runtime/archive.mjs：搜寻之前先按范围过滤（filter），连「多常见」的权重也只算范围内的 ----
 ARCHIVE_RELATED_OPT = ("\t\t\tminScore = 9,\n\t\t\twithScore = false,\n\t\t} = {},\n\t) {",
@@ -1107,13 +1298,24 @@ OLD_TOOLS_EXECUTE = r'''			try {
 				return { ok: true, message: await run(args, scopes(exec.agent)) };
 			} catch (error) {
 '''
-NEW_TOOLS_EXECUTE = r'''			// 翻旧事的规则（recall-rules.mjs）：这一轮没有线索就不翻；能翻的只有这一轮看得到的范围、平常 6 个月内。
+NEW_TOOLS_EXECUTE = r'''			// 翻旧事的规则（recall-rules.mjs）：这一轮没有线索就不翻；翻出来的每一则都要过统一的隐私关卡（tool 用途：
+			// 这一轮看得到的范围、平常 6 个月内），别的地方来的标出来源。
 			const recall = runtime.recallScope?.(exec.agent);
 			if (recall && !recall.plan.tools) return { ok: true, message: NO_CLUE_TOOL };
 			// 守门员没判出来（逾时、出错）：工具开着让她自己决定，但一轮最多翻 TOOL_BUDGET 次。
 			if (recall && !recall.plan.recall && ++recall.toolUses > TOOL_BUDGET)
 				return { ok: true, message: TOOL_SPENT };
-			const filter = recall ? (row) => Boolean(recall.admit(row)) : undefined;
+			const view = recall ? runtime.exitView(recall, 'tool') : undefined;
+			const labels = new Map();
+			const filter = view
+				? (row) => {
+						const from = runtime.privacy.pass({ type: 'message', row }, view);
+						if (from === null) return false;
+						labels.set(row.id, from);
+						return true;
+					}
+				: undefined;
+			if (filter) filter.labels = labels;
 			try {
 				return { ok: true, message: await run(args, scopes(exec.agent), filter) };
 			} catch (error) {
@@ -1151,7 +1353,9 @@ NEW_TOOLS_SEARCH = r'''			async ({ query, author, channel_id, since, until, limi
 				// 她自己说过的话不是证据：一次最多跟别人的话一样多（以前一搜全是她自己的错话）。
 				const others = rows.filter((row) => !row.bot).length;
 				const own = new Set(rows.filter((row) => row.bot).slice(-Math.max(others, 1)));
-				rows = rows.filter((row) => !row.bot || own.has(row));
+				rows = rows
+					.filter((row) => !row.bot || own.has(row))
+					.map((row) => ({ ...row, from: filter?.labels?.get(row.id) }));
 				return rows.length
 					? await render(rows)
 					: filter
@@ -1167,32 +1371,58 @@ OLD_TOOLS_OPEN = r'''			async ({ message_id, before = 5, after = 5 }, from) => {
 				});
 '''
 NEW_TOOLS_OPEN = r'''			async ({ message_id, before = 5, after = 5 }, from, filter) => {
-				const rows = runtime.archive.around(message_id, {
-					before,
-					after,
-					scopes: from,
-					filter,
-				});
+				const rows = runtime.archive
+					.around(message_id, {
+						before,
+						after,
+						scopes: from,
+						filter,
+					})
+					.map((row) => ({ ...row, from: filter?.labels?.get(row.id) }));
 '''
 
 # 翻纪录的输出：作者带 id（两个同名的人分得开）。
 OLD_TOOLS_RENDER = ("${places.get(row.channel_id)} ${row.author}${row.edited ? '（改過）' : ''}：",
-                    "${places.get(row.channel_id)} ${row.author}${row.author_id ? `（id:${row.author_id}）` : ''}${row.edited ? '（改過）' : ''}：")
+                    "${places.get(row.channel_id)}${row.from && row.from.includes('伺服器') ? `（${row.from}）` : ''} ${row.author}${row.author_id ? `（id:${row.author_id}）` : ''}${row.edited ? '（改過）' : ''}：")
 
 # ---- dsh-plugin-discord/lib/gateway-scopes.mjs：闸道附上的「本频道可核对的记忆」也照同一套规则 ----
 OLD_SCOPES_MEMORIES = r'''		try {
 			const rows=runtime.memory.active(scope).filter(row=>row.channelId===target.channelId &&
 				(row.guildId??null)===target.guildId && id(row.messageId)).slice(-6);
 '''
-NEW_SCOPES_MEMORIES = r'''		// 翻旧事的规则（dsh-social-runtime/recall-rules.mjs）：这一轮没有线索就不附；平常只附 6 个月内的。
+NEW_SCOPES_MEMORIES = r'''		// 闸道附上的「本頻道有原始來源可核對的記憶」也是出口：这一轮没有线索就不附；每一条都过统一的隐私关卡
+		// （dsh-social-runtime/privacy-gate.mjs：全部出处都要在、这里看得到、平常 6 个月内）。
 		const live=runtime.turns?.get(target.sessionId);
 		const recall=typeof runtime.recallFor==='function' ? runtime.recallFor(live?.channelId===target.channelId ? live : undefined) : null;
 		if (recall && !recall.plan.recall) return [];
+		const view=recall ? runtime.exitView(recall,'recall') : null;
 		try {
 			const rows=runtime.memory.active(scope).filter(row=>row.channelId===target.channelId &&
 				(row.guildId??null)===target.guildId && id(row.messageId) &&
-				(!recall || recall.plan.since<=Date.parse(row.at) && Date.parse(row.at)<=recall.plan.until)).slice(-6);
+				(!view || runtime.privacy.pass({type:'record',record:{...row,scope}},view)!==null)).slice(-6);
 '''
+OLD_SCOPES_ELIGIBLE_CALL = ("\t\t\tconst allowed=this.historyEligible(target,ids,runtime.archive);\n",
+                            "\t\t\tconst allowed=this.historyEligible(target,ids,runtime.archive,runtime);\n")
+# 聊天回放（history-view）与闸道附上的记忆用的讯息：也过统一的隐私关卡（live：同一个地方、帐本里没有删除纪录）。
+OLD_SCOPES_ELIGIBLE = r'''	historyEligible(target,events,archive) {
+		if (!archive || !this.bound(target.channelId,target.sessionId)) return new Set();
+'''
+NEW_SCOPES_ELIGIBLE = r'''	// 聊天回放与闸道附上的记忆要用的讯息：统一的隐私关卡（dsh-social-runtime/privacy-gate.mjs，live 用途：
+	// 同一个地方、帐本里没有删除纪录；讯息本身另外直接向 Discord 核对）。外挂单独跑、没有 runtime 时照旧只看删除纪录。
+	historyEligible(target,events,archive,runtime) {
+		if (!archive || !this.bound(target.channelId,target.sessionId)) return new Set();
+		const gate=runtime?.privacy;
+		if (gate) {
+			const guildId=target.guildId??null;
+			const view=gate.view({guildId,channelId:target.channelId,dm:!guildId,authorId:target.ownerId},{purpose:'live'});
+			return new Set(events.filter(event=>!this.revoked.has(event) && gate.pass({type:'message',
+				row:{id:event,channel_id:target.channelId,guild_id:guildId,scope:guildId?'group':'dm'},proof:'discord'},view)!==null));
+		}
+'''
+
+# ---- dsh-plugin-discord/lib/index.js：聊天回放的 eligible 把 runtime 交给 historyEligible（才能问关卡）----
+PLUGIN_ELIGIBLE = ("    eligible: (target,events) => scopeAuthority.historyEligible(target,events,\n      ctx.get('socialHeartbeatSessions')?.runtime.archive),\n",
+                   "    eligible: (target,events) => scopeAuthority.historyEligible(target,events,\n      ctx.get('socialHeartbeatSessions')?.runtime.archive, ctx.get('socialHeartbeatSessions')?.runtime),\n")
 
 # ---- dsh-plugin-discord/lib/natural-participation.mjs：失败的批次现在会留着重试 ----
 NP_WARN = (".catch(() => this.warn('背景整理记忆失败，这批先略过。'));",
@@ -1248,25 +1478,32 @@ def port_runtime(content):
                                 (OLD_ROLE_DM, NEW_ROLE_DM), MANNERS, (OLD_GROUP_SIGNATURE, NEW_GROUP_SIGNATURE),
                                 (OLD_GROUP_MEMORIES, NEW_GROUP_MEMORIES), OLD_PREPARE, OLD_INBOX, OLD_SPEAKERS,
                                 (OLD_CONTROL_PERSON, NEW_CONTROL_PERSON), (OLD_CONTROL_FACTS, NEW_CONTROL_FACTS),
-                                (OLD_CONTROL_LIST, NEW_CONTROL_LIST)):
+                                (OLD_CONTROL_LIST, NEW_CONTROL_LIST), COMMIT_SOURCE, COMMIT_CONTEXT,
+                                (OLD_HEARTBEAT, NEW_HEARTBEAT), STREAM, IMAGE_GATE):
         content = once(content, anchor, replacement)
-    for gone in ("reasoningEffort: 'off',\n\t\t\t\tmaxTokens: 800,", "kind: 'fact', importance: 0.6", "（私下跟你說的，群裡別提）"):
+    for gone in ("reasoningEffort: 'off',\n\t\t\t\tmaxTokens: 800,", "kind: 'fact', importance: 0.6", "（私下跟你說的，群裡別提）",
+                 "this.commitments.checkedRecall(\n"):
         if gone in content:
             raise ValueError("旧的整理设定或私下标记还在，停止。")
+    # 统一的隐私关卡：以前各自判断范围的函式不能留着（其他地方不再自己判断）。
+    for gone in ("placeOf(", "recordPlace(", "noteLabel(", "namesVisible(", "scopeView(", "placeLabel("):
+        if gone in content:
+            raise ValueError("移植后还有各自判断范围的函式（" + gone + "），停止。")
     return content
 
 
 def port_memory(content):
     if "record.pinned === true" in content:
         raise ValueError("这份 release 的 memory.mjs 已经移植过。")
-    return once(once(content, *MEMORY_SIGNATURE), *MEMORY_CATEGORY)
+    return once(once(once(content, *MEMORY_SIGNATURE), *MEMORY_CATEGORY), *MEMORY_SOURCES)
 
 
 def port_notes(content):
     if "context(people, { admit" in content:
         raise ValueError("这份 release 的 notes.mjs 已经移植过。")
-    for anchor, replacement in ((OLD_NOTES_CONTEXT, NEW_NOTES_CONTEXT), (OLD_NOTES_CARDS, NEW_NOTES_CARDS),
-                                (OLD_NOTES_UPDATE, NEW_NOTES_UPDATE), (OLD_NOTES_HEADER, NEW_NOTES_HEADER)):
+    for anchor, replacement in (NOTES_CRYPTO, (OLD_NOTES_CONTEXT, NEW_NOTES_CONTEXT), (OLD_NOTES_CARDS, NEW_NOTES_CARDS),
+                                (OLD_NOTES_UPDATE, NEW_NOTES_UPDATE), (OLD_NOTES_HEADER, NEW_NOTES_HEADER),
+                                (OLD_NOTES_JOURNAL, NEW_NOTES_JOURNAL)):
         content = once(content, anchor, replacement)
     return content
 
@@ -1289,9 +1526,17 @@ def port_tools(content):
 
 
 def port_scopes(content):
-    if "recall-rules.mjs" in content:
+    if "recall-rules.mjs" in content or "privacy-gate.mjs" in content:
         raise ValueError("这份 release 的 gateway-scopes.mjs 已经移植过翻旧事的规则。")
-    return once(content, OLD_SCOPES_MEMORIES, NEW_SCOPES_MEMORIES)
+    content = once(content, OLD_SCOPES_MEMORIES, NEW_SCOPES_MEMORIES)
+    content = once(content, *OLD_SCOPES_ELIGIBLE_CALL)
+    return once(content, OLD_SCOPES_ELIGIBLE, NEW_SCOPES_ELIGIBLE)
+
+
+def port_plugin(content):
+    if "runtime.archive, ctx.get('socialHeartbeatSessions')?.runtime)" in content:
+        raise ValueError("这份 release 的 dsh-plugin-discord/lib/index.js 已经移植过。")
+    return once(content, *PLUGIN_ELIGIBLE)
 
 
 def port_participation(content):
@@ -1309,8 +1554,8 @@ def port_fish(content):
 # 移植后的档案（相对 release 副本根目录）；新增的两个来自仓库。
 PATCHED = ("dsh-social-runtime/index.mjs", "dsh-social-runtime/memory.mjs", "dsh-social-runtime/notes.mjs",
            "dsh-social-runtime/archive.mjs", "dsh-social-runtime/chat-tools.mjs", "dsh-plugin-discord/lib/gateway-scopes.mjs",
-           "dsh-plugin-discord/lib/natural-participation.mjs", "dsh-fish-memory/lib/index.js")
-ADDED = ("dsh-social-runtime/recall-rules.mjs", "dsh-social-runtime/notes-batches.mjs")
+           "dsh-plugin-discord/lib/natural-participation.mjs", "dsh-fish-memory/lib/index.js", "dsh-plugin-discord/lib/index.js")
+ADDED = ("dsh-social-runtime/recall-rules.mjs", "dsh-social-runtime/notes-batches.mjs", "dsh-social-runtime/privacy-gate.mjs")
 
 
 def main(argv=None, replace=None):
@@ -1322,11 +1567,11 @@ def main(argv=None, replace=None):
     args = parser.parse_args(argv)
     read = lambda name: (args.release / name).read_text(encoding="utf-8").replace("\r\n", "\n")
     source = lambda name: (args.repo / name).read_bytes() if args.worktree else git(args.repo, "show", f"{args.rev}:{name}")
-    ports = (port_runtime, port_memory, port_notes, port_archive, port_tools, port_scopes, port_participation, port_fish)
+    ports = (port_runtime, port_memory, port_notes, port_archive, port_tools, port_scopes, port_participation, port_fish, port_plugin)
     files = [(args.release / name, port(read(name)).encode("utf-8")) for name, port in zip(PATCHED, ports)]
     files += [(args.release / name, source("deploy/social/" + name.split("/")[-1])) for name in ADDED]
     write_all(files, **({"replace": replace} if replace else {}))
-    print("已移植：" + "、".join(name.split("/")[-1] for name in PATCHED) + "，新增 " + "、".join(name.split("/")[-1] for name in ADDED))
+    print("已移植：" + "、".join(PATCHED) + "；新增 " + "、".join(ADDED))
 
 
 if __name__ == "__main__":

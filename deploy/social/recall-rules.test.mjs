@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { NoteBatches, failureKind, linesBasis } from './notes-batches.mjs';
+import { PrivacyGate } from './privacy-gate.mjs';
 import {
 	ChannelVisibility,
 	MEMORY_MANNERS,
@@ -17,7 +18,6 @@ import {
 	inWindow,
 	noContent,
 	parseRecallGate,
-	placeOf,
 	recallGatePrompt,
 	recallPlan,
 } from './recall-rules.mjs';
@@ -203,45 +203,268 @@ test('平常只翻 6 个月内；提到日期就翻那段时间（可以更早�
 	assert.equal(datedRange('今天好熱', { now: NOW }), undefined);
 });
 
-test('范围：同一个频道可以；别的公开频道要点名或明确在问、并标来源；私讯与不公开的频道不拿到别处', () => {
-	const isPublic = (id) => ['A', 'B'].includes(id);
-	const here = { guildId: 'G', channelId: 'A', dm: false };
-	const chat = recallPlan('今天好熱', { now: NOW });
+test('范围（统一的隐私关卡）：同一个频道可以；别的公开频道（含别的服务器）要点名或明确在问、并标来源；私讯与不公开的频道不拿到别处', () => {
+	const channels = { 11111: 'G', 22222: 'G', 33333: 'G', 44444: 'H' };
+	const visibility = {
+		isPublic: (id) => ['11111', '22222', '44444'].includes(id),
+		guildOf: (id) => channels[id],
+		name: (id) => ({ 11111: 'a', 22222: 'b', 44444: 'far' })[id],
+		guildName: (id) => (id === 'H' ? '遠方' : undefined),
+		known: new Set(),
+	};
+	const t = new Date(NOW - DAY).toISOString();
+	const row = (id, channel, scope = 'group', guild = 'G') => ({
+		id,
+		channel_id: channel,
+		guild_id: scope === 'dm' ? null : guild,
+		scope,
+		t,
+	});
+	const rows = [
+		row('1000001', '11111'),
+		row('1000002', '22222'),
+		row('1000003', '33333'),
+		row('1000004', '44444', 'group', 'H'),
+		row('1000005', '55555', 'dm'),
+		row('1000006', '66666', 'dm'),
+	];
+	const gate = new PrivacyGate({
+		visibility,
+		ledger: () => rows,
+		ownerIds: ['9000001'],
+	});
+	const here = { guildId: 'G', channelId: '11111', dm: false };
+	const chat = recallPlan('今天好熱', {
+		now: NOW,
+		verdict: { recall: true, explicit: false },
+	});
 	const asking = recallPlan('上次說的暗號', {
 		now: NOW,
 		verdict: { recall: true, explicit: true },
 	});
-	const named = { ...chat, recall: true, channels: new Set(['B']) };
-	const row = (channel, scope = 'group', guild = 'G') => ({
-		channel_id: channel,
-		guild_id: scope === 'dm' ? null : guild,
-		scope,
+	const pass = (id, where, plan, purpose = 'recall') =>
+		gate.pass(
+			{ type: 'message', row: { id } },
+			gate.view(where, { purpose, plan }),
+		);
+	assert.equal(pass('1000001', here, chat), '');
+	assert.equal(pass('1000002', here, chat), null, '閒聊不翻別的頻道');
+	assert.equal(pass('1000002', here, asking), '#b');
+	assert.equal(
+		pass('1000002', here, { ...chat, channels: new Set(['22222']) }),
+		'#b',
+		'點名那個頻道',
+	);
+	assert.equal(pass('1000003', here, asking), null, '不公開的頻道');
+	assert.equal(
+		pass('1000004', here, asking),
+		'#far（遠方 伺服器）',
+		'別的伺服器的公開頻道：標出伺服器',
+	);
+	assert.equal(pass('1000005', here, asking), null, '群聊看不到私訊');
+	assert.equal(
+		pass(
+			'1000002',
+			here,
+			recallPlan('x', { now: NOW, verdict: { recall: false } }),
+		),
+		null,
+		'守門員說不用翻',
+	);
+	assert.equal(
+		pass('1000002', here, asking, 'live'),
+		null,
+		'眼前的對話只認同一個地方',
+	);
+	assert.equal(
+		pass('1000002', here, chat, 'scope'),
+		'#b',
+		'指令的輸出不看線索',
+	);
+	assert.equal(pass('1999999', here, asking), null, '帳本裡查不到就不放行');
+	// 私讯：同一个私讯可以，公开频道可以（标来源），不公开的频道、别的私讯不行。
+	const dm = {
+		guildId: null,
+		channelId: '55555',
+		dm: true,
+		authorId: '9000001',
+	};
+	assert.equal(
+		pass('1000005', dm, asking),
+		'私訊（私下）',
+		'同一個私訊：可以，原話標私下',
+	);
+	assert.equal(pass('1000006', dm, asking), null);
+	assert.equal(pass('1000001', dm, asking), '#a');
+	assert.equal(pass('1000003', dm, asking), null);
+	// 唯一的例外：主人本人在私讯里下 /記憶 指令。
+	const command = (where, owner) =>
+		gate.pass(
+			{ type: 'message', row: { id: '1000003' } },
+			gate.view(where, { purpose: 'scope', ownerCommand: owner }),
+		);
+	assert.equal(
+		command(dm, true),
+		'別的頻道',
+		'主人私訊的 /記憶：看得到，照樣標出來源',
+	);
+	assert.equal(command(dm, false), null, '不是指令就照來源過濾');
+	assert.equal(
+		command({ ...dm, authorId: '9000002' }, true),
+		null,
+		'不是主人本人',
+	);
+	assert.equal(command(here, true), null, '群組裡不是例外');
+});
+
+test('统一的隐私关卡：召回记录与人物卡的每一个出处都要过；名字至少一则看得到；改过的出处不带', () => {
+	const visibility = {
+		isPublic: (id) => id === '22222',
+		guildOf: () => 'G',
+		name: () => 'b',
+		known: new Set(),
+	};
+	const t = new Date(NOW - DAY).toISOString();
+	const rows = [
+		{ id: '1000001', channel_id: '11111', guild_id: 'G', scope: 'group', t },
+		{ id: '1000002', channel_id: '33333', guild_id: 'G', scope: 'group', t },
+		{
+			id: '1000003',
+			channel_id: '11111',
+			guild_id: 'G',
+			scope: 'group',
+			t,
+			edited: new Date(NOW).toISOString(),
+		},
+		{
+			id: '1000004',
+			channel_id: '11111',
+			guild_id: 'G',
+			scope: 'group',
+			t,
+			bot: true,
+		},
+	];
+	const notes = {
+		noteText: (line) =>
+			line.replace(/^\d{4}-\d{2}-\d{2} /, '').replace(/ \(src:: [\d, ]+\)/, ''),
+		noteSources: (line) =>
+			/\(src:: ([\d, ]+)\)/.exec(line)?.[1].split(/,\s*/) ?? [],
+	};
+	const gate = new PrivacyGate({ visibility, ledger: () => rows, notes });
+	const view = gate.view(
+		{ guildId: 'G', channelId: '11111', dm: false },
+		{ purpose: 'scope' },
+	);
+	const record = (sources, extra = {}) => ({
+		scope: 'group',
+		at: new Date(NOW - DAY).toISOString(),
+		sources,
+		...extra,
 	});
-	assert.equal(placeOf(row('A'), here, chat, isPublic), 'here');
 	assert.equal(
-		placeOf(row('B'), here, chat, isPublic),
-		null,
-		'閒聊不翻別的頻道',
-	);
-	assert.equal(placeOf(row('B'), here, asking, isPublic), 'elsewhere');
-	assert.equal(placeOf(row('B'), here, named, isPublic), 'elsewhere');
-	assert.equal(placeOf(row('P'), here, asking, isPublic), null, '不公開的頻道');
-	assert.equal(
-		placeOf(row('B', 'group', 'H'), here, asking, isPublic),
-		null,
-		'別的伺服器',
+		gate.pass({ type: 'record', record: record(['1000001']) }, view),
+		'',
 	);
 	assert.equal(
-		placeOf(row('D', 'dm'), here, asking, isPublic),
+		gate.pass({ type: 'record', record: record(['1000001', '1000002']) }, view),
 		null,
-		'群聊看不到私訊',
+		'有一個出處在不公開頻道',
 	);
-	// 私讯：同一个私讯可以，公开频道可以（标来源），不公开的频道不行。
-	const dm = { guildId: null, channelId: 'D', dm: true };
-	assert.equal(placeOf(row('D', 'dm'), dm, asking, isPublic), 'here');
-	assert.equal(placeOf(row('E', 'dm'), dm, asking, isPublic), null);
-	assert.equal(placeOf(row('A'), dm, asking, isPublic), 'elsewhere');
-	assert.equal(placeOf(row('P'), dm, asking, isPublic), null);
+	assert.equal(
+		gate.pass({ type: 'record', record: record(['1000001', '1999999']) }, view),
+		null,
+		'有一個出處被刪',
+	);
+	assert.equal(
+		gate.pass(
+			{ type: 'record', record: { ...record([]), messageId: '1000001' } },
+			view,
+		),
+		'',
+		'舊記錄只有 messageId',
+	);
+	assert.equal(
+		gate.pass({ type: 'record', record: record(['1000003']) }, view),
+		null,
+		'寫下之後被改過',
+	);
+	assert.equal(
+		gate.pass({ type: 'record', record: record(['1000004']) }, view),
+		null,
+		'她自己說的不是證據',
+	);
+	assert.equal(
+		gate.pass(
+			{ type: 'record', record: record(['1000001'], { scope: 'owner-1' }) },
+			view,
+		),
+		null,
+		'私訊的記錄不到群裡',
+	);
+	assert.equal(
+		gate.pass({ type: 'record', record: record(['1000001:edit2']) }, view),
+		'',
+		'編輯事件用原訊息 id',
+	);
+	assert.equal(
+		gate.pass(
+			{ type: 'note', line: '2026-11-27 喜歡貓 (src:: 1000001)' },
+			view,
+		),
+		'',
+	);
+	assert.equal(
+		gate.pass(
+			{ type: 'note', line: '2026-11-27 喜歡貓 (src:: 1000001, 1000002)' },
+			view,
+		),
+		null,
+	);
+	assert.equal(
+		gate.pass({ type: 'note', line: '2026-11-27 喜歡貓' }, view),
+		null,
+		'沒有出處',
+	);
+	assert.equal(
+		gate.pass(
+			{ type: 'note', line: '2026-11-27 （私下）喜歡貓 (src:: 1000001)' },
+			view,
+		),
+		null,
+		'私下的不到群裡',
+	);
+	assert.equal(
+		gate.pass({ type: 'name', name: '阿肥', sources: ['1000002'] }, view),
+		null,
+		'只在不公開頻道被叫',
+	);
+	assert.equal(
+		gate.pass(
+			{ type: 'name', name: '阿肥', sources: ['1000002', '1000001'] },
+			view,
+		),
+		'',
+		'這裡也有人這樣叫',
+	);
+	assert.equal(
+		gate.pass({ type: 'name', name: '舊名', sources: undefined }, view),
+		null,
+		'沒記出處的舊名字',
+	);
+	assert.equal(
+		gate.pass({ type: 'fact', line: '群規', confirmed: true }, view),
+		'',
+		'站長確認過的長期事實',
+	);
+	assert.equal(
+		gate.pass(
+			{ type: 'note', line: '2026-11-27 喜歡貓 (src:: 1000001)' },
+			gate.view(undefined, { purpose: 'scope' }),
+		),
+		null,
+		'不知道給誰看就不放行',
+	);
 });
 
 test('频道可见性：@everyone 看得到才算公开；讨论串跟着上层，私人讨论串不公开；问不到就当不公开', async () => {
@@ -256,12 +479,16 @@ test('频道可见性：@everyone 看得到才算公开；讨论串跟着上层�
 			{
 				id: '22222',
 				name: 'secret',
-				permission_overwrites: [{ id: '90000', allow: '0', deny: VIEW }],
+				permission_overwrites: [
+					{ id: '90000', type: 0, allow: '0', deny: VIEW },
+				],
 			},
 			{
 				id: '33333',
 				name: 'opened',
-				permission_overwrites: [{ id: '90000', allow: VIEW, deny: '0' }],
+				permission_overwrites: [
+					{ id: '90000', type: 0, allow: VIEW, deny: '0' },
+				],
 			},
 		],
 		'/channels/44444': {
@@ -413,6 +640,103 @@ test('频道可见性：角色或个人的拒绝都算不公开；读不到历�
 		false,
 		'看不懂的權限當不公開',
 	);
+});
+
+test('频道可见性（第 2 轮）：闸道重连就作废；缺覆写栏位、覆写不完整都当不公开；讨论串删掉后晚到的回应不复活；别的服务器也认得', async () => {
+	const VIEW = 1n << 10n;
+	const HISTORY = 1n << 16n;
+	let hidden = false;
+	let hold;
+	const guild = (id, name) => ({
+		id,
+		name,
+		roles: [{ id, permissions: String(VIEW | HISTORY) }],
+	});
+	const visibility = new ChannelVisibility(async (path) => {
+		if (path === '/channels/44444' && hold) await hold;
+		if (path === '/guilds/90000') return guild('90000', '魚缸');
+		if (path === '/guilds/80000') return guild('80000', '遠方');
+		if (path === '/guilds/90000/channels')
+			return [
+				{
+					id: '11111',
+					name: 'a-room',
+					permission_overwrites: hidden
+						? [{ id: '90000', type: 0, allow: '0', deny: String(VIEW) }]
+						: [],
+				},
+				{ id: '22222', name: 'no-field' },
+				{
+					id: '33333',
+					name: 'bad-row',
+					permission_overwrites: [{ id: '90000', allow: '0', deny: '0' }],
+				},
+			];
+		if (path === '/guilds/80000/channels')
+			return [{ id: '55555', name: 'far', permission_overwrites: [] }];
+		if (path === '/channels/44444')
+			return {
+				id: '44444',
+				guild_id: '90000',
+				type: 11,
+				parent_id: '11111',
+				name: 'thread',
+			};
+		throw new Error('404');
+	});
+	await visibility.warm('90000');
+	assert.equal(visibility.isPublic('11111'), true);
+	assert.equal(
+		visibility.isPublic('22222'),
+		false,
+		'缺 permission_overwrites 這一欄',
+	);
+	assert.equal(visibility.isPublic('33333'), false, '覆寫沒有 type');
+	// 断线期间权限收紧（没收到 CHANNEL_UPDATE）：重连的 READY 一来就作废，重新载入以后照新的。
+	hidden = true;
+	assert.equal(
+		visibility.isPublic('11111'),
+		true,
+		'（前提）沒收到事件以前還是舊的',
+	);
+	assert.equal(
+		visibility.observe({
+			t: 'READY',
+			d: { guilds: [{ id: '90000' }, { id: '80000' }] },
+		}),
+		true,
+	);
+	assert.equal(visibility.isPublic('11111'), false, 'READY 以後不沿用舊的快取');
+	await visibility.warmAll();
+	assert.equal(visibility.isPublic('11111'), false);
+	// 别的服务器（READY 里列的）也载入了，标得出服务器名字。
+	assert.equal(visibility.isPublic('55555'), true);
+	assert.equal(visibility.guildOf('55555'), '80000');
+	assert.equal(visibility.guildName('80000'), '遠方');
+	assert.ok(visibility.names().has('55555'), '點名頻道認得別的伺服器的');
+	hidden = false;
+	assert.equal(
+		visibility.observe({ t: 'GUILD_CREATE', d: { id: '90000' } }),
+		true,
+	);
+	assert.equal(visibility.isPublic('11111'), false, 'GUILD_CREATE 也作廢');
+	await visibility.warm('90000');
+	assert.equal(visibility.isPublic('11111'), true);
+	// 讨论串：问的途中被删，晚到的回应不能让它复活。
+	let release;
+	hold = new Promise((resolve) => (release = resolve));
+	const pending = visibility.warmChannel('44444');
+	visibility.observe({
+		t: 'THREAD_DELETE',
+		d: { id: '44444', guild_id: '90000', parent_id: '11111' },
+	});
+	release();
+	hold = undefined;
+	await pending;
+	await visibility.warm('90000');
+	assert.equal(visibility.isPublic('44444'), false, '刪掉的討論串');
+	await visibility.warmChannel('44444');
+	assert.equal(visibility.isPublic('44444'), false, '刪掉的討論串不再問');
 });
 
 test('行为规则写着 keeper 的几条，用她的口吻', () => {
