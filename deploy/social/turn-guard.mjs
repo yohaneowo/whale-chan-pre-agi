@@ -747,6 +747,10 @@ export function foldSocialReply(events, promptSeq) {
 // 之类、中文或标点旁边的空白；句子中间的标点（顿号、逗号、冒号……）、提及（<@…>）、两个英文字或数字之间的
 // 空白都照留。剩下的要跟工具送过的某一则一模一样才算重复。没有字（只剩标点表情）也算重复。工具没送过字：不算重复。
 // 第 4 轮审查：句尾的问号也算数（「要不要去？」是问句，跟「要不要去」不一样）；全形半形的问号一样（NFKC）。
+// 主人的决定（2026-11-29）：拿掉「已经传了／档案在这」这类交件说法的规则判断（不靠规则猜意思，跟「要不要画」
+// 同一个原则）。只有跟工具刚送过的某一则完全相同才略过，比对前只做两种正规化：全形半形（NFKC）、空白
+// （连续的空白当一个；中文、标点旁边的空白，与看不见的格式字元不算）。大小写、表情、千分位、句尾标点都算数。
+// 偶尔多回一句，总比吞掉该说的话好。没有字（只有空白）也算重复；工具没送过字：不算重复。
 const SPACED = /[\p{L}\p{N}]/u;
 const UNSPACED =
 	/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -759,10 +763,7 @@ const plainText = (text) => {
 	const chars = [
 		...String(text ?? '')
 			.normalize('NFKC')
-			.toLowerCase()
-			.replace(/<a?:\w+:\d+>/gu, '')
-			.replace(/[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Cf}︎️⃣]/gu, '')
-			.replace(/(?<=\d),(?=\d{3}(?!\d))/gu, '')
+			.replace(/\p{Cf}/gu, '')
 			.replace(/[\p{Z}\s]+/gu, ' ')
 			.trim(),
 	];
@@ -771,56 +772,14 @@ const plainText = (text) => {
 			(char, index) =>
 				char !== ' ' || keepsSpace(chars[index - 1], chars[index + 1]),
 		)
-		.join('')
-		.replace(/[\s.!~…、,;:。．｡､]+$/u, '');
+		.join('');
 };
 export function repeatsToolText(text, sent) {
 	const earlier = (Array.isArray(sent) ? sent : []).map(plainText);
 	if (!earlier.length) return false;
 	const mine = plainText(text);
 	if (!mine) return true;
-	return earlier.some((row) => row === mine) || restatesToolText(mine, earlier);
-}
-
-// 魚缸验收（2026-11-29）：工具送了「1 到 100 有 25 個質數，檔案在這」＋档案以后，最后又多一句「已經傳了，有 25 個質數」。
-// 字不一样，全文等价抓不到。只在这种「交件的话＋把工具说过的事再讲一次」才算重复，而且要同时满足：
-//   - 有交件的话（已經傳了、傳好了、檔案在這、在上面、附上、請查收……），没有就照旧只认一模一样（不猜意思）；
-//   - 不长（60 字以内）、不是问句（有问号就是在问新的事）；
-//   - 每个数字（含正负号、小数、百分比）、英文字、提及、网址，工具都说过（+100 跟 100 一样，跟 -100 不一样）；
-//   - 拿掉交件的话与语气词以后，剩下的中文：单一个字要在工具的字里出现过，两个字以上的每两个相邻的字都要在
-//     工具的话里相邻出现过（「下午五點」的「午五」工具没说过，就不算）。「不過」「漏了」这类新的话都过不了。
-const DELIVERY =
-	/已[經经]|[傳传发發](?:好|了|給|给|上去|過|过)|附(?:上|好|檔|档|了)|(?:檔案|档案|檔|档|文件)(?:在|放)|上面|如上|查收/u;
-const FILLER =
-	/已[經经]|[傳传发發](?:好了|好|了|給你|给你|上去|過了|过了|過|过)|附(?:上了|上|好了|好|檔|档|了)|檔案|档案|文件|請查收|请查收|查收|在上面|上面|如上|給你|给你|在這裡|在这里|這裡|这里|在這|在这|這邊|这边|放在|[我你妳都就也好了喔哦噢囉啰咯啦呢吧呀啊喲唷嗯欸誒哈]/gu;
-const FACT = /<@[!&]?\d+>|https?:\/\/\S+|[+\-−]?\d+(?:\.\d+)?%?|[a-z]+/gu;
-const factOf = (token) => token.replace(/^[+]/u, '').replace(/^−/u, '-');
-const hanRuns = (text) =>
-	text
-		.replace(FACT, ' ')
-		.split(/[^\p{Script=Han}]+/u)
-		.filter(Boolean);
-function restatesToolText(mine, earlier) {
-	if ([...mine].length > 60 || /\?/u.test(mine) || !DELIVERY.test(mine))
-		return false;
-	const said = earlier.join('\n');
-	const facts = new Set((said.match(FACT) ?? []).map(factOf));
-	if (!(mine.match(FACT) ?? []).every((token) => facts.has(factOf(token))))
-		return false;
-	const chars = new Set();
-	const pairs = new Set();
-	for (const run of hanRuns(said)) {
-		const list = [...run];
-		list.forEach((char, index) => {
-			chars.add(char);
-			if (index) pairs.add(list[index - 1] + char);
-		});
-	}
-	return hanRuns(mine.replace(FACT, ' ').replace(FILLER, ' ')).every((run) => {
-		const list = [...run];
-		if (list.length === 1) return chars.has(list[0]);
-		return list.slice(1).every((char, index) => pairs.has(list[index] + char));
-	});
+	return earlier.some((row) => row === mine);
 }
 
 // ---- 送答前核对的 Discord 查询（#86 第 3 条） ----
@@ -1012,35 +971,59 @@ function fieldsOf(req, payload = req.payload) {
 // 这个频道是什么：{ guildId }（服务器里的频道、讨论串）或 { dm: true, recipients }（私讯）。查不出来就丢错。
 // 第 4 轮审查：频道属于哪个服务器、一对一私讯的收件人都不会变，查到就记着（最多 1000 个）；群组私讯（type 3）
 // 的成员会变，每次重查。频道没给 type、私讯没给收件人，都当成查不出来。
+// 主人的决定（2026-11-29）：私讯不确定就不送，「确定不是大小姐」才放行。Sol 复验：收件人阵列不是空的、
+// 却没有看得懂的 ID（{}、null、字串、数字），或是没见过的数字型别，以前都当成「不是她」照送。现在：
+//   - 型别要是 Discord 文件列的其中一种（私讯 1、3；服务器里的频道与讨论串那几种），其他都当成查不出来；
+//   - 私讯的每一个收件人都要是 { id: 字串的 ID }（数字的 ID 会失真，1565256739425751070 会变成 …751000）；
+//   - 服务器里的频道要有字串的 guild_id；
+//   - 查询失败、逾时（guardOjousamaRest 的 lookupMs）也是查不出来。
+const DM_TYPES = new Set([1, 3]);
+const GUILD_TYPES = new Set([0, 2, 4, 5, 10, 11, 12, 13, 14, 15, 16]);
+const SNOWFLAKE = /^\d{1,25}$/u;
+const isSnowflake = (value) =>
+	typeof value === 'string' && SNOWFLAKE.test(value);
+// 从 Discord 回的频道资料算出关卡要的（看不懂就丢错）。
+function infoOf(channel) {
+	const type = channel?.type;
+	if (DM_TYPES.has(type)) {
+		const rows = channel.recipients;
+		if (
+			!Array.isArray(rows) ||
+			!rows.length ||
+			!rows.every((row) => isSnowflake(row?.id))
+		)
+			throw new Error('dm recipients unknown');
+		return { dm: true, recipients: new Set(rows.map((row) => row.id)) };
+	}
+	if (GUILD_TYPES.has(type) && isSnowflake(channel.guild_id))
+		return { dm: false, guildId: channel.guild_id };
+	throw new Error('unknown channel');
+}
 const channelCache = new Map();
+function remember(key, type, info) {
+	if (type === 3) return;
+	channelCache.set(key, info);
+	if (channelCache.size > 1000)
+		channelCache.delete(channelCache.keys().next().value);
+}
 async function channelInfo(channelId, lookup) {
 	const key = String(channelId);
 	const hit = channelCache.get(key);
 	if (hit) return hit;
 	const channel = await lookup(`/channels/${key}`);
-	const type = channel?.type;
-	if (!Number.isInteger(type)) throw new Error('unknown channel type');
-	let info;
-	if (type === 1 || type === 3) {
-		if (!Array.isArray(channel.recipients) || !channel.recipients.length)
-			throw new Error('dm without recipients');
-		info = {
-			dm: true,
-			recipients: new Set(
-				channel.recipients.map((row) => String(row?.id ?? row ?? '')),
-			),
-		};
-	} else
-		info = {
-			dm: false,
-			guildId: channel.guild_id ? String(channel.guild_id) : undefined,
-		};
-	if (type !== 3) {
-		channelCache.set(key, info);
-		if (channelCache.size > 1000)
-			channelCache.delete(channelCache.keys().next().value);
-	}
+	const info = infoOf(channel);
+	remember(key, channel.type, info);
 	return info;
+}
+// Sol 复验：开讨论串以后，第一句要先查这个新讨论串是什么；查询暂时失败，第一句被挡，就留下空的讨论串。
+// Discord 开好讨论串时回的就是这个讨论串的资料（id、type、guild_id），看得懂就直接记下来，第一句不用再查。
+function rememberThread(result) {
+	try {
+		if (!isSnowflake(result?.id) || ![10, 11, 12].includes(result.type)) return;
+		remember(result.id, result.type, infoOf(result));
+	} catch {
+		/* 看不懂就不记，之后照常查。 */
+	}
 }
 
 // 她在这个频道所在的服务器拥有的身分组（查不到就是 undefined：当成提到的身分组都是她的）。
@@ -1067,10 +1050,11 @@ async function ojousamaRoles(channelId, lookup) {
 // 这则会叫到她的原因（空的就是叫不到）。origin：工具执行一开始记下的来源；有来源（工具送的）才查被回覆的那则是谁的。
 export async function ojousamaTriggers(req, { lookup, origin } = {}) {
 	if (!req) return [];
-	if (req.kind === 'dm')
-		return String(req.payload?.recipient_id ?? '') === OJOUSAMA_ID
-			? ['dm']
-			: [];
+	// 主人的决定（2026-11-29）：开私讯的对象看不懂（不是字串的 ID）也不开。
+	if (req.kind === 'dm') {
+		const to = req.payload?.recipient_id;
+		return !isSnowflake(to) || to === OJOUSAMA_ID ? ['dm'] : [];
+	}
 	const reasons = new Set();
 	// 第 4 轮审查：送到现有频道的讯息（含改讯息、讨论串）先查频道：跟她的私讯不送，查不出来也不送。
 	if (['message', 'edit', 'thread'].includes(req.kind) && req.channelId) {
@@ -1152,19 +1136,30 @@ async function defuse(req, body, form, lookup) {
 // 包住 Discord REST（桥接建好 DiscordRest 以后马上包；trackSocialSends 也会包，已经包过的不再包）。
 // 第 4 轮审查：多一个 ojousamaPreflight(method, path, body, form)：照同样的规矩检查、不送，会被挡就丢同样的错。
 // 桥接自己的送讯（没有工具来源）可以改写的就改写；改写不了的（私讯她、查不到频道）也丢错。
-export function guardOjousamaRest(rest) {
+// 主人的决定（2026-11-29）：查询逾时（lookupMs，预设 4 秒）就当成查不出来，不送；就算底下的 REST 不理会
+// AbortSignal、一直不回，也不会卡着。
+export function guardOjousamaRest(rest, { lookupMs = 4_000 } = {}) {
 	if (!rest || rest[OJOUSAMA_GATED]) return rest;
 	const judge = async (target, method, path, body, form) => {
 		const req = outgoingOf(method, path, body, form);
 		if (!req || permitted(req, ojousamaPermit.getStore())) return { ok: true };
-		const lookup = (route) =>
-			target.request(
-				'GET',
-				route,
-				undefined,
-				undefined,
-				globalThis.AbortSignal.timeout(4_000),
-			);
+		const lookup = async (route) => {
+			const signal = globalThis.AbortSignal.timeout(lookupMs);
+			let timer;
+			try {
+				return await Promise.race([
+					target.request('GET', route, undefined, undefined, signal),
+					new Promise((_resolve, reject) => {
+						timer = setTimeout(
+							() => reject(new Error(`lookup ${route} timed out`)),
+							lookupMs,
+						);
+					}),
+				]);
+			} finally {
+				clearTimeout(timer);
+			}
+		};
 		const origin = sendOrigin.getStore();
 		const reasons = await ojousamaTriggers(req, { lookup, origin });
 		if (!reasons.length) return { ok: true };
@@ -1185,9 +1180,14 @@ export function guardOjousamaRest(rest) {
 				const send = (b = body, f = form) =>
 					target.request(method, path, b, f, ...more);
 				const verdict = await judge(target, method, path, body, form);
-				if (verdict.ok) return await send();
-				const fixed = await defuse(verdict.req, body, form, verdict.lookup);
-				return await send(fixed.body, fixed.form);
+				const result = verdict.ok
+					? await send()
+					: await defuse(verdict.req, body, form, verdict.lookup).then(
+							(fixed) => send(fixed.body, fixed.form),
+						);
+				if (outgoingOf(method, path, body, form)?.kind === 'thread')
+					rememberThread(result);
+				return result;
 			};
 		},
 	});

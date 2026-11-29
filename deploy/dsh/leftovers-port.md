@@ -71,9 +71,21 @@
 - `repeatsToolText`：句尾的问号算数（问句跟直述句不一样）。
 - 画室每件作品最后看的版本超过 8 件时，只丢最早一件交不了的（贴过或旧稿），不挤掉还没交的。
 - `discord_create_thread` 在一般频道先用关卡的 `ojousamaPreflight`（只检查、不送）验第一句，过了才开讨论串，不留下空的讨论串。
-- 魚缸验收（2026-11-29）：工具送了「结论＋档案」以后，最后又多一句换了字的「已經傳了，有 25 個質數」。`repeatsToolText` 多认一种重复：有交件的话（已經傳了、檔案在這、在上面……）、60 字以内、不是问句，而且每个数字（含正负号）、英文字、提及都是工具说过的，剩下的中文（拿掉交件的话与语气词）每两个相邻的字都在工具的话里相邻出现过。「下午 3 點→5 點」「+100→-100」「不過 1 不算」照送；没有交件的话的照旧只认一模一样。
+- 魚缸验收（2026-11-29）（第 5 轮照主人的决定拿掉了，见下面）：工具送了「结论＋档案」以后，最后又多一句换了字的「已經傳了，有 25 個質數」。`repeatsToolText` 多认一种重复：有交件的话（已經傳了、檔案在這、在上面……）、60 字以内、不是问句，而且每个数字（含正负号）、英文字、提及都是工具说过的，剩下的中文（拿掉交件的话与语气词）每两个相邻的字都在工具的话里相邻出现过。「下午 3 點→5 點」「+100→-100」「不過 1 不算」照送；没有交件的话的照旧只认一模一样。
 
 测试（修前全部失败、修后全部通过）：`ojousama-gate.test.mjs`「第 4 轮审查」5 项、`leftovers.test.mjs`「第 4 条（第 4 轮审查）」、`studio.test.mjs`「第 4 轮审查」、`leftovers.test.mjs`「第 4 条（魚缸验收）」、`test_port_ojou_gate.py` 的 `test_round4_exact_code_and_thread_preflight`；正式版副本 `ojou-gate-repro.mjs` 多 9 项（魚缸验收那项：f1c255d 的副本失败、这一版通过）（第 3 轮修完的副本 8 项失败，这一轮的副本全过），其中一项照她打开引用回覆以后的样子（type 19、`message_reference` 指着这次发问、内容不带编号）确认认得出来，没引用但带编号的也认得出来。假 Discord 的频道查询补上 `type`（关卡会先查频道）。
+
+### 第 5 轮：主人的两个决定＋Sol 复验（2026-11-29）
+
+一样用 `port_ojou_gate.py` 从现行 `…-l779` 往上叠（只差 5 个档）。
+
+- **私讯不确定就不送**（主人的决定）：`turn-guard.mjs` 的 `channelInfo`（`infoOf`）只认 Discord 文件列的频道型别（私讯 1、3；服务器里的 0、2、4、5、10～16），私讯的每个收件人都要是 `{ id: 字串的 ID }`、服务器里的频道要有字串的 `guild_id`，其他（`[{}]`、`[{ id: null }]`、数字 ID、字串、型别 99、没有 `guild_id`）一律当成查不出来、不送。开私讯（`POST /users/@me/channels`）的 `recipient_id` 不是字串的 ID 也不开。查询逾时（`guardOjousamaRest(rest, { lookupMs })`，预设 4 秒）自己计时，底下的 REST 不理会 AbortSignal 也不会卡住。专用的 `discord_ask_ojousama` 照旧是唯一的例外。
+- **重复判断改回只挡一字不差的**（主人的决定）：拿掉魚缸验收那次加的「已經傳了／檔案在這」交件说法规则（`restatesToolText`）。`repeatsToolText` 比对前只做全形半形（NFKC）与空白的正规化，大小写、表情、千分位、句尾标点都算数；跟工具送过的某一则完全相同才略过，其他照送。Sol 找到的误判（「商店已經開門了」「文件週五公開」、日文的新内容、A/B 人数互换、「已經傳了，有 25 個質數」）现在都照送。
+- **开讨论串不留空的**：关卡记住 Discord 开好讨论串时回的资料（`rememberThread`：`id`、`type` 10～12、`guild_id`），第一句不用再查；`discord_create_thread` 第一句没送出去就 `DELETE` 那个讨论串（删不掉就在错误里说）。
+- **编号只拿掉这次的那一个**（`withoutCode`）：前后接英文字母或数字的是别的编号，不动；括号要两边都包着编号才一起拿掉；全形的编号（＃ＱＡＢＣＤＥ）也拿掉。
+- **转寄不算引用；有精确回覆就不并进只带编号的话**（`ojousamaReplies`）：只有 `message_reference` 没给 `type` 或 `type` 0 才算回覆，转寄（`type` 1）当成没引用；同一批里有精确回覆这次发问的，只收精确回覆。
+
+测试（修前全部失败、修后全部通过）：`ojousama-gate.test.mjs`「主人的决定」「开讨论串：Discord 回的新讨论串资料记下来」、`leftovers.test.mjs`「第 4 条（主人的决定）」、`test_port_ojou_gate.py` 的 `test_round5_code_forward_and_precise_only`（用 node 跑补丁里的程式）、`test_round5_thread_removed_when_first_line_fails`；正式版副本 `ojou-gate-repro.mjs` 多 5 项（`leftovers-bd0ea06` 的副本 5 项失败，这一轮的副本全过）。照主人的决定，以前「只差句尾标点、表情、千分位也算重复」的几个断言改成照送（`leftovers.test.mjs` 第 4 条那几项、`leftovers-repro.mjs` 第 4 条、`ojou-gate-repro.mjs` 第 4 轮问号那项的前提）。
 
 ## 第 10 条：按服务器分工作区（没做）
 

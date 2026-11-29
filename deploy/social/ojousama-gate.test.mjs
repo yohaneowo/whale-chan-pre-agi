@@ -518,3 +518,121 @@ test('第 4 轮审查：群友回覆大小姐的讯息时，画室判断拿不�
 	});
 	assert.equal(other.text, '畫一隻狗');
 });
+
+// ---- 主人的决定（2026-11-29）：私讯不确定就不送 ----
+// Sol 复验：假 REST 回传非空的收件人阵列、却没有看得懂的 ID，或传回没见过的数字型别时，桥接和工具都会送出去。
+// 现在「确定不是大小姐」才放行：收件人每一个都要有字串的 ID；型别要是认得的；查询失败、逾时都不送。
+test('主人的决定：私讯的收件人有一点不确定（看不懂的 ID、型别不对、栏位缺漏、没见过的频道型别、逾时）就不送', async () => {
+	const { guardOjousamaRest } = await import('./turn-guard.mjs');
+	const odd = {
+		'6100000000000000001': { type: 1, recipients: [{}] },
+		'6100000000000000002': { type: 1, recipients: [{ id: null }] },
+		// 数字的 ID 会失真（1565256739425751070 变成 …751000），看起来就不是她了。
+		'6100000000000000003': {
+			type: 1,
+			recipients: [{ id: Number(HER) }],
+		},
+		'6100000000000000004': { type: 1, recipients: ['garbage'] },
+		'6100000000000000005': {
+			type: 3,
+			recipients: [{ id: '1000000000000000006' }, { name: '?' }],
+		},
+		'6100000000000000006': { type: 99, recipients: [{ id: 'x' }] },
+		'6100000000000000007': { type: 0 },
+		'6100000000000000008': { type: 1, recipients: { id: HER } },
+		'6100000000000000009': { type: 1, recipients: [{ id: '' }] },
+	};
+	const fake = fakeRest(
+		Object.fromEntries(
+			Object.entries(odd).map(([id, channel]) => [
+				`/channels/${id}`,
+				{ id, ...channel },
+			]),
+		),
+	);
+	const gated = guardOjousamaRest(fake);
+	for (const id of Object.keys(odd)) {
+		await assert.rejects(
+			asTool(() =>
+				gated.request('POST', `/channels/${id}/messages`, { content: '嗨' }),
+			),
+			/查不到/u,
+			`工具 ${JSON.stringify(odd[id])}`,
+		);
+		await assert.rejects(
+			gated.request('POST', `/channels/${id}/messages`, { content: '嗨' }),
+			/查不到/u,
+			`桥接 ${JSON.stringify(odd[id])}`,
+		);
+	}
+	// 开私讯：收件人 ID 不是字串（数字会失真）也不开。
+	await assert.rejects(
+		gated.request('POST', '/users/@me/channels', { recipient_id: Number(HER) }),
+		/discord_ask_ojousama/u,
+	);
+	assert.equal(fake.sent.length, 0);
+	// 查询一直不回（逾时）：不送，也不会一直卡着。
+	const hang = {
+		sent: [],
+		async request(method, _path, body) {
+			if (method === 'GET') return await new Promise(() => {});
+			this.sent.push(body);
+			return { id: '9' };
+		},
+	};
+	await assert.rejects(
+		guardOjousamaRest(hang, { lookupMs: 30 }).request(
+			'POST',
+			'/channels/6100000000000000010/messages',
+			{ content: '嗨' },
+		),
+		/查不到/u,
+	);
+	assert.equal(hang.sent.length, 0);
+	// 确定不是她的私讯、一般频道照送。
+	const ok = fakeRest(routes4);
+	await asTool(() =>
+		guardOjousamaRest(ok).request('POST', `/channels/${DM_FRIEND}/messages`, {
+			content: '嗨',
+		}),
+	);
+	await guardOjousamaRest(ok).request('POST', '/users/@me/channels', {
+		recipient_id: '1000000000000000006',
+	});
+	assert.equal(ok.sent.length, 2);
+});
+
+// Sol 复验：开讨论串时，新讨论串的查询如果暂时失败，第一句被挡下，留下空的讨论串。
+// 现在关卡记住 Discord 开好讨论串时回的频道资料（在哪个服务器、是讨论串），第一句不用再查。
+test('开讨论串：Discord 回的新讨论串资料记下来，第一句不用再查（查询暂时失败也不会留下空的讨论串）', async () => {
+	const { guardOjousamaRest } = await import('./turn-guard.mjs');
+	const NEW_THREAD = '7100000000000000001';
+	const sent = [];
+	const rest = {
+		async request(method, path, body) {
+			if (method === 'GET') {
+				if (path === `/channels/${CHANNEL}`)
+					return { id: CHANNEL, guild_id: GUILD, type: 0 };
+				throw new Error(`discord REST GET ${path} failed: 503`);
+			}
+			sent.push(path);
+			if (path.endsWith('/threads'))
+				return { id: NEW_THREAD, guild_id: GUILD, type: 11, name: body.name };
+			return { id: '9000000000000000002', content: body?.content ?? '' };
+		},
+	};
+	const gated = guardOjousamaRest(rest);
+	await asTool(async () => {
+		await gated.request('POST', `/channels/${CHANNEL}/threads`, {
+			name: '狗',
+			type: 11,
+		});
+		await gated.request('POST', `/channels/${NEW_THREAD}/messages`, {
+			content: '這是什麼狗',
+		});
+	});
+	assert.deepEqual(sent, [
+		`/channels/${CHANNEL}/threads`,
+		`/channels/${NEW_THREAD}/messages`,
+	]);
+});

@@ -243,9 +243,9 @@ test('#86 第 4 条：最后那段跟工具送过的一样才略过；有新内�
 		true,
 	);
 	assert.equal(
-		repeatsToolText('算好了：總共 1234 元，檔案在這拿去！', sent),
+		repeatsToolText('算好了:總共 1,234 元,檔案在這拿去', sent),
 		true,
-		'只差空白、千分位与句尾的标点',
+		'只差空白与全形半形',
 	);
 	// 第 2 轮审查：只是送过的一部分不算（只有全文等价才略过）。
 	assert.equal(repeatsToolText('總共 1,234 元', sent), false, '是送过的一部分');
@@ -294,9 +294,14 @@ test('#86 第 4 条（第 2 轮审查）：只有确定全文等价才算重复�
 		'小数点不能忽略',
 	);
 	assert.equal(
-		repeatsToolText('算好了，總共１２３４元 😄', ['算好了，總共 1,234 元']),
+		repeatsToolText('算好了，總共１,２３４元', ['算好了，總共 1,234 元']),
 		true,
-		'只差空白、全形半形、千分位与表情',
+		'只差空白与全形半形',
+	);
+	// 主人的决定（2026-11-29）：表情、千分位也算数（只有一字不差才略过）。
+	assert.equal(
+		repeatsToolText('算好了，總共１２３４元 😄', ['算好了，總共 1,234 元']),
+		false,
 	);
 });
 
@@ -375,11 +380,9 @@ test('#86 第 4 条（第 3 轮审查）：句子中间的标点、提及、英�
 		false,
 		'百分比算数',
 	);
-	assert.equal(
-		repeatsToolText('好喔！🐳', ['好喔']),
-		true,
-		'只差句尾标点与表情',
-	);
+	// 主人的决定（2026-11-29）：句尾标点与表情也算数。
+	assert.equal(repeatsToolText('好喔！🐳', ['好喔']), false);
+	assert.equal(repeatsToolText('好喔！', ['好喔!']), true, '全形半形');
 	assert.equal(
 		repeatsToolText('改到下午 3 點', ['改到下午3點']),
 		true,
@@ -403,57 +406,38 @@ test('#86 第 4 条（第 4 轮审查）：句尾的问号算数（问句跟直�
 		true,
 		'全形半形的问号一样',
 	);
-	assert.equal(repeatsToolText('好喔！', ['好喔']), true, '惊叹号照旧不算');
+	// 主人的决定（2026-11-29）：惊叹号也算数。
+	assert.equal(repeatsToolText('好喔！', ['好喔']), false);
 });
 
-// 魚缸验收（2026-11-29）：工具送了「结论＋档案」以后，最后又多一句换了字的「已經傳了，有 25 個質數」。
-test('#86 第 4 条（魚缸验收）：说「已经传了」又把工具说过的事换句话讲一次：算重复；多了新资讯照送', async () => {
+// 主人的决定（2026-11-29）：拿掉「已经传了／档案在这」这类交件说法的规则判断（不靠规则猜意思）。
+// 只有跟工具刚送过的文字完全相同（先做空白和全形半形的正规化）才略过；其他一律照送。
+// Sol 复验找出的误判（以前都被当成重复吞掉）现在都照送。
+test('#86 第 4 条（主人的决定）：只有跟工具送过的一字不差才略过；Sol 找到的误判都照送', async () => {
 	const { repeatsToolText } = await import('./turn-guard.mjs');
-	const tool = [
-		'1 到 100 有 25 個質數，檔案在這\n2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97',
-	];
-	for (const text of [
-		'已經傳了，有 25 個質數',
-		'已經傳了，有25個質數',
-		'傳好了～1 到 100 有 25 個質數喔',
-		'檔案在上面，有 25 個質數',
-		'已經傳了',
-		'檔案在這了喔',
-	])
-		assert.equal(repeatsToolText(text, tool), true, text);
-	for (const text of [
-		'已經傳了，有 26 個質數',
-		'已經傳了，不過 1 不算質數',
-		'已經傳了，最大的是 97，最小的是 2，但我漏了 101',
-		'已經傳了，下次可以算到 1000',
-		'有 25 個質數',
-		'已經傳了，要不要也算 1 到 200？',
+	for (const [text, tool] of [
+		['商店已經開門了', ['我查了商店開門的時間，檔案在這']],
+		['已經傳了，文件週五公開', ['週五公開的是報告，文件下週一公開，檔案在這']],
+		['已經傳了，明日東京は晴れじゃない', ['明日東京は晴れ，檔案在這']],
+		['已經傳了，A 組 5 人，B 組 3 人', ['A 組 3 人，B 組 5 人，檔案在這']],
+		['檔案在這，B 組 3 人、A 組 5 人', ['A 組 3 人，B 組 5 人，檔案在這']],
+		[
+			'已經傳了，有 25 個質數',
+			[
+				'1 到 100 有 25 個質數，檔案在這\n2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97',
+			],
+		],
 	])
 		assert.equal(repeatsToolText(text, tool), false, text);
-	// 上一轮不能误判的：时间、正负号、中间的标点、提及不同。
-	const meet = ['改到下午 3 點，檔案在這'];
-	assert.equal(repeatsToolText('已經傳了，改到下午 5 點', meet), false);
-	assert.equal(repeatsToolText('已經傳了，改到下午五點', meet), false);
-	assert.equal(repeatsToolText('已經傳了，改到下午 3 點', meet), true);
-	assert.equal(
-		repeatsToolText('已經傳了，是 -100', ['結果是 +100，檔案在這']),
-		false,
-	);
-	assert.equal(
-		repeatsToolText('已經傳了，是 100', ['結果是 +100，檔案在這']),
-		true,
-	);
-	assert.equal(
-		repeatsToolText('已經傳了，叫 <@1000000000000000002> 來', [
-			'叫 <@1000000000000000005> 來，檔案在這',
-		]),
-		false,
-	);
-	assert.equal(
-		repeatsToolText('已經傳了，選 B、C', ['選 BC，檔案在這']),
-		false,
-	);
-	// 没有「已经传了」这类话的，照旧只认一模一样（不猜意思）。
-	assert.equal(repeatsToolText('甲，乙', ['甲乙']), false);
-	assert.equal(repeatsToolText('有 25 個質數', tool), false);
+	// 完全相同（只差空白、全形半形）：略过。
+	const tool = ['已經傳了，有 25 個質數'];
+	assert.equal(repeatsToolText('已經傳了，有 25 個質數', tool), true);
+	assert.equal(repeatsToolText('已經傳了,有25個質數', tool), true);
+	assert.equal(repeatsToolText(' 已經傳了，有　２５　個質數 ', tool), true);
+	// 字不一样就照送（标点、表情、大小写、千分位也算数）。
+	assert.equal(repeatsToolText('已經傳了，有 25 個質數！', tool), false);
+	assert.equal(repeatsToolText('已經傳了，有 25 個質數 🐳', tool), false);
+	assert.equal(repeatsToolText('OK', ['ok']), false);
+	assert.equal(repeatsToolText('總共 1234 元', ['總共 1,234 元']), false);
+	assert.equal(repeatsToolText('已經傳了', tool), false);
 });

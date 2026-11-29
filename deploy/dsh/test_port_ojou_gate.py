@@ -5,7 +5,9 @@
 """
 
 import hashlib
+import json
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -75,7 +77,7 @@ class PortOjouGate(unittest.TestCase):
         self.assertNotIn("slot.cancel()", retry[retry.index("catch (again)"):])
         wait = pg.OJOU_WAIT_NEW
         self.assertNotIn("open = false", wait, "不再收「紧接着、没人插话」的话")
-        self.assertIn("return carriesCode(message.content, code);", wait)
+        self.assertIn("!repliesTo(message) && carriesCode(message.content, code)", wait)
 
     def test_round4_exact_code_and_thread_preflight(self):
         # 第 4 轮审查：编号精确比对（不用「包含」）；开讨论串前先验第一句，过了才开。
@@ -85,6 +87,57 @@ class PortOjouGate(unittest.TestCase):
         thread = dict(pg.DISCORD).get(pg.THREAD_OLD, "")
         self.assertIn("rest.ojousamaPreflight(", thread)
         self.assertLess(thread.index("ojousamaPreflight("), thread.index("/threads`"))
+
+    def test_round5_code_forward_and_precise_only(self):
+        # 第 5 轮（Sol 复验）：编号只拿掉这次的那一个（前后接英数的是别的编号、只有一边的括号不删、全形也拿掉）；
+        # 转寄不算引用；同一批有精确回覆时不并进只带编号的话。直接用 node 跑补丁里的程式。
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node")
+        stub = (
+            "const OJOUSAMA = { id: '9', perHour: 6, waitMs: 1 };\n"
+            "const randomInt = (n) => 0;\n"
+            "const sleep = async () => {};\n"
+            "const oldestFirst = (a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1);\n"
+        )
+        script = stub + pg.OJOU_WAIT_NEW + r"""
+const out = [];
+const code = '#QABCDE';
+const wide = (t) => t.replace(/[#A-Z0-9]/gu, (c) => String.fromCodePoint(c.codePointAt(0) + 0xfee0));
+out.push(withoutCode('上次的編號是 #QABCDE7，這次是柴犬', code));
+out.push(withoutCode('那是柴犬（' + wide(code) + '）', code));
+out.push(withoutCode('那是柴犬（我看耳朵 #QABCDE）', code));
+out.push(withoutCode('那是柴犬（#QABCDE）。', code));
+out.push(withoutCode('那是柴犬 編號 #Q ABCDE', code));
+const her = (id, content, ref) => ({ id, channel_id: '5', author: { id: '9' }, content, ...(ref ? { message_reference: ref } : {}) });
+out.push(ojousamaReplies([her('11', '轉寄', { type: 1, message_id: '10', channel_id: '5' })], '10', { channelId: '5', code }).length);
+out.push(ojousamaReplies([her('11', '柴犬', { type: 0, message_id: '10', channel_id: '5' }), her('12', '狐狸 #QABCDE')], '10', { channelId: '5', code }).map((m) => m.content).join('|'));
+out.push(ojousamaReplies([her('11', '狐狸 #QABCDE'), her('12', '還有 ' + wide(code))], '10', { channelId: '5', code }).map((m) => m.content).join('|'));
+out.push(ojousamaReplies([her('11', '柴犬', { message_id: '10' })], '10', { channelId: '5', code }).length);
+console.log(JSON.stringify(out));
+"""
+        path = self.tmp / "wait.mjs"
+        write(path, script)
+        result = subprocess.run([node, str(path)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [
+            "上次的編號是 #QABCDE7，這次是柴犬",
+            "那是柴犬",
+            "那是柴犬（我看耳朵）",
+            "那是柴犬。",
+            "那是柴犬",
+            0,
+            "柴犬",
+            "狐狸 #QABCDE|還有 " + "＃ＱＡＢＣＤＥ",
+            1,
+        ])
+
+    def test_round5_thread_removed_when_first_line_fails(self):
+        # 第 5 轮（Sol 复验）：开好讨论串以后第一句没送出去（例如新讨论串的查询暂时失败），把讨论串删掉，不留空的。
+        thread = dict(pg.DISCORD).get(pg.THREAD_OLD, "")
+        after = thread[thread.index("/threads`"):]
+        self.assertIn("'DELETE'", after)
+        self.assertLess(after.index("postMessage(rest, thread.id, first)"), after.index("'DELETE'"))
 
     def test_stage_writes_nothing_when_a_joint_is_missing(self):
         index = self.old / pg.PLUGIN / "index.js"

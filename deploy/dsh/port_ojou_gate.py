@@ -3,7 +3,7 @@
 主人 2026-11-29 的决定：所有发讯息的共同出口加一道关卡，除了专用的「问大小姐」工具以外，一律不准叫大小姐。
 跟前几次一样，release 有仓库里没有的补丁，所以不能用仓库重建：
 1. 仓库里跟现行 release 一字不差的模组（sha256 核对 779af54 的版本），整个换成这一版：
-   - turn-guard.mjs：送讯关卡 guardOjousamaRest（@ 她、她的身分组、回覆她、「/」开头、私讯她都挡；工具送的整则
+   - turn-guard.mjs（第 5 轮：私讯收件人不确定就不送、重复判断只挡一字不差的、记住新讨论串）：送讯关卡 guardOjousamaRest（@ 她、她的身分组、回覆她、「/」开头、私讯她都挡；工具送的整则
      不送并告诉她用专用工具，桥接自己的回话改写成叫不到她的样子）、withOjousamaAsk（专用工具的一次许可）、
      withoutOjousama（读回来的不收她的话）；trackSocialSends 一律先过关卡；repeatsToolText 保留句中标点与提及。
    - studio.mjs：每件作品各记最后看到的那版，重看旧稿不会挤掉同一轮可以交的新稿。
@@ -15,6 +15,8 @@
      第 4 轮审查（Sol 复验）：编号精确比对（前后再接英文字母或数字的是别的编号）；一般频道开讨论串先验第一句
      （关卡的 ojousamaPreflight），过了才开，不留下空的讨论串。大小姐那边打开引用回覆（reply_with_quote）以后，
      她的回答会挂回覆指着这次发问（精确回覆），编号是备援。
+     第 5 轮（Sol 复验）：编号只拿掉这次的那一个（别的编号不动、括号两边都在才拿掉、全形也认）；转寄不算引用；
+     同一批有精确回覆就只收精确回覆；开好讨论串以后第一句没送出去就把讨论串删掉。
    - dsh-social-runtime/chat-tools.mjs：翻聊天纪录不收她的话。
 任何一个接点对不上就整个停下，一个档都不写。
 
@@ -45,6 +47,93 @@ REPLACED = {
 
 # ---- discord-tools.mjs ----
 # 区段：从 start 到 end（含）整段换掉；start 刚好出现一次，end 在 start 后面 limit 字以内。
+# 第 5 轮（Sol 复验）：编号只拿掉这次的那一个、转寄不算引用、有精确回覆就不并进只带编号的话。
+OJOU_MATCH = r"""// 第 4 轮审查：以前拿掉空白以后用「包含」比，「#QABCDE7」（别的编号）也算这次的。现在要精确对上：
+// 编号前后不能再接英文字母或数字；字与字之间可以有空白，全形半形、大小写一样。
+const codePattern = (code) =>
+	new RegExp(
+		`(?<![A-Z0-9])#\\s*Q\\s*${code.slice(2).split('').join('\\s*')}(?![A-Z0-9])`,
+		'u',
+	);
+const carriesCode = (content, code) =>
+	/^#Q[A-Z0-9]{5}$/u.test(String(code ?? '')) &&
+	codePattern(code).test(
+		String(content ?? '')
+			.normalize('NFKC')
+			.toUpperCase(),
+	);
+// 第 5 轮（Sol 复验）：交回去的话只拿掉这次的那一个编号。以前前后多删了字元：
+//   - 「#QABCDE7」（别的编号）被拿掉前面一段，剩下「7」；现在前后接英文字母或数字的不动；
+//   - 只有一边的括号（「（我看耳朵 #QABCDE）」的「）」）也被删；现在括号要两边都包着编号才一起拿掉；
+//   - 全形的编号（＃ＱＡＢＣＤＥ）没拿掉；现在每个字都认全形半形、大小写。
+const WIDE_OFFSET = 0xfee0;
+const wideOf = (char) => String.fromCodePoint(char.codePointAt(0) + WIDE_OFFSET);
+const ALNUM = 'A-Za-z0-9Ａ-Ｚａ-ｚ０-９';
+const PAIRS = [
+	['\\(', '\\)'],
+	['（', '）'],
+	['\\[', '\\]'],
+	['【', '】'],
+	['「', '」'],
+];
+const codeSource = (code) =>
+	`(?<![${ALNUM}])` +
+	code
+		.split('')
+		.map((char) => {
+			const forms = [char, wideOf(char)];
+			if (/[A-Z]/u.test(char))
+				forms.push(char.toLowerCase(), wideOf(char.toLowerCase()));
+			return `[${forms.join('')}]`;
+		})
+		.join('\\s*') +
+	`(?![${ALNUM}])`;
+export function withoutCode(content, code) {
+	const text = String(content ?? '');
+	if (!/^#Q[A-Z0-9]{5}$/u.test(String(code ?? ''))) return text;
+	const label = '(?:(?:編號|编号)\\s*[:：]?\\s*)?';
+	const exact = codeSource(code);
+	const wrapped = PAIRS.map(
+		([open, close]) => `${open}\\s*${label}${exact}\\s*${close}`,
+	).join('|');
+	return text
+		.replace(new RegExp(`\\s*(?:${wrapped})`, 'gu'), '')
+		.replace(new RegExp(`\\s*${label}${exact}`, 'gu'), '')
+		.trim();
+}
+// 第 5 轮（Sol 复验）：只有「回覆」（message_reference 没给 type 或 type 0）才算引用；转寄（type 1）不算，
+// 当成没引用（转寄本身的内容是空的）。同一批里有精确回覆这次发问的，就只收精确回覆，不再并进只带编号的话
+// （精确回覆为主，编号是备援）。
+const repliesTo = (message) => {
+	const ref = message.message_reference;
+	return ref?.message_id && (ref.type ?? 0) === 0 ? ref : undefined;
+};
+export function ojousamaReplies(messages, askId, { channelId, code } = {}) {
+	const where = String(channelId ?? '');
+	if (!where) return [];
+	const hers = (messages ?? [])
+		.filter(
+			(message) =>
+				/^\d+$/.test(String(message?.id ?? '')) &&
+				BigInt(message.id) > BigInt(askId) &&
+				String(message.channel_id ?? '') === where &&
+				message.author?.id === OJOUSAMA.id,
+		)
+		.sort(oldestFirst);
+	const precise = hers.filter((message) => {
+		const ref = repliesTo(message);
+		return (
+			ref &&
+			String(ref.message_id) === String(askId) &&
+			String(ref.channel_id ?? where) === where
+		);
+	});
+	if (precise.length) return precise;
+	return hers.filter(
+		(message) => !repliesTo(message) && carriesCode(message.content, code),
+	);
+}
+"""
 OJOU_WAIT_START = "// 发问之后等她回：找发问之后她发的讯息，她可能分几则说，等到没有新的再合起来。\n// #86 第 7 条"
 OJOU_WAIT_END = "\treturn replies.map((message) => message.content).filter(Boolean);\n}\n"
 OJOU_WAIT_NEW = """// 发问之后等她回：找发问之后她发的讯息，她可能分几则说，等到没有新的再合起来。
@@ -64,56 +153,7 @@ export function ojousamaCode(pick = (n) => randomInt(n)) {
 \t\tArray.from({ length: 5 }, () => CODE_CHARS[pick(CODE_CHARS.length)]).join('')
 \t);
 }
-// 第 4 轮审查：以前拿掉空白以后用「包含」比，「#QABCDE7」（别的编号）也算这次的。现在要精确对上：
-// 编号前后不能再接英文字母或数字；字与字之间可以有空白，全形半形、大小写一样。
-const codePattern = (code) =>
-\tnew RegExp(
-\t\t`(?<![A-Z0-9])#\\\\s*Q\\\\s*${code.slice(2).split('').join('\\\\s*')}(?![A-Z0-9])`,
-\t\t'u',
-\t);
-const carriesCode = (content, code) =>
-\t/^#Q[A-Z0-9]{5}$/u.test(String(code ?? '')) &&
-\tcodePattern(code).test(
-\t\tString(content ?? '')
-\t\t\t.normalize('NFKC')
-\t\t\t.toUpperCase(),
-\t);
-export function withoutCode(content, code) {
-\tif (!code) return String(content ?? '');
-\tconst rest = code.slice(2).split('').join('\\\\s*');
-\treturn String(content ?? '')
-\t\t.replace(
-\t\t\tnew RegExp(
-\t\t\t\t`[(（\\\\[【「]?\\\\s*(?:編號|编号)?\\\\s*[#＃]\\\\s*[QＱ]\\\\s*${rest}\\\\s*[)）\\\\]】」]?`,
-\t\t\t\t'giu',
-\t\t\t),
-\t\t\t'',
-\t\t)
-\t\t.trim();
-}
-export function ojousamaReplies(messages, askId, { channelId, code } = {}) {
-\tconst where = String(channelId ?? '');
-\tif (!where) return [];
-\treturn (messages ?? [])
-\t\t.filter(
-\t\t\t(message) =>
-\t\t\t\t/^\\d+$/.test(String(message?.id ?? '')) &&
-\t\t\t\tBigInt(message.id) > BigInt(askId) &&
-\t\t\t\tString(message.channel_id ?? '') === where &&
-\t\t\t\tmessage.author?.id === OJOUSAMA.id,
-\t\t)
-\t\t.sort(oldestFirst)
-\t\t.filter((message) => {
-\t\t\tconst ref = message.message_reference?.message_id;
-\t\t\tif (ref)
-\t\t\t\treturn (
-\t\t\t\t\tref === String(askId) &&
-\t\t\t\t\tString(message.message_reference?.channel_id ?? where) === where
-\t\t\t\t);
-\t\t\treturn carriesCode(message.content, code);
-\t\t});
-}
-
+""" + OJOU_MATCH + """
 // 第 3 轮审查：发问带 nonce（enforce_nonce），Discord 已经收到的同一则不会再多一则。
 export const ojousamaNonce = () =>
 \t'ojou' + Date.now().toString(36) + randomInt(36 ** 4).toString(36);
@@ -265,7 +305,23 @@ THREAD_NEW = """			// 第 4 轮审查：第一句先过「不准叫大小姐」�
 					type: 11,
 				},
 			);
-			if (first) await postMessage(rest, thread.id, first);"""
+			// 第 5 轮（Sol 复验）：开好讨论串以后第一句没送出去（例如新讨论串的查询暂时失败、被关卡挡下），
+			// 把讨论串删掉，不留下空的讨论串；删不掉就在错误里说清楚。
+			if (first)
+				try {
+					await postMessage(rest, thread.id, first);
+				} catch (error) {
+					const removed = await rest
+						.request('DELETE', `/channels/${thread.id}`)
+						.then(
+							() => true,
+							() => false,
+						);
+					if (removed) throw error;
+					throw new Error(
+						`${String(error?.message ?? error)}（討論串 ${thread.id} 已經開了，第一句沒送出去，也刪不掉）`,
+					);
+				}"""
 DISCORD = [
     ("import { listableChannels, staleVisibility } from './privacy-gate.mjs';\n",
      "import { listableChannels, staleVisibility } from './privacy-gate.mjs';\n"
