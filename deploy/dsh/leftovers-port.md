@@ -71,8 +71,9 @@
 - `repeatsToolText`：句尾的问号算数（问句跟直述句不一样）。
 - 画室每件作品最后看的版本超过 8 件时，只丢最早一件交不了的（贴过或旧稿），不挤掉还没交的。
 - `discord_create_thread` 在一般频道先用关卡的 `ojousamaPreflight`（只检查、不送）验第一句，过了才开讨论串，不留下空的讨论串。
+- 魚缸验收（2026-11-29）：工具送了「结论＋档案」以后，最后又多一句换了字的「已經傳了，有 25 個質數」。`repeatsToolText` 多认一种重复：有交件的话（已經傳了、檔案在這、在上面……）、60 字以内、不是问句，而且每个数字（含正负号）、英文字、提及都是工具说过的，剩下的中文（拿掉交件的话与语气词）每两个相邻的字都在工具的话里相邻出现过。「下午 3 點→5 點」「+100→-100」「不過 1 不算」照送；没有交件的话的照旧只认一模一样。
 
-测试（修前全部失败、修后全部通过）：`ojousama-gate.test.mjs`「第 4 轮审查」5 项、`leftovers.test.mjs`「第 4 条（第 4 轮审查）」、`studio.test.mjs`「第 4 轮审查」、`test_port_ojou_gate.py` 的 `test_round4_exact_code_and_thread_preflight`；正式版副本 `ojou-gate-repro.mjs` 多 8 项（第 3 轮修完的副本 8 项失败，这一轮的副本全过），其中一项照她打开引用回覆以后的样子（type 19、`message_reference` 指着这次发问、内容不带编号）确认认得出来，没引用但带编号的也认得出来。假 Discord 的频道查询补上 `type`（关卡会先查频道）。
+测试（修前全部失败、修后全部通过）：`ojousama-gate.test.mjs`「第 4 轮审查」5 项、`leftovers.test.mjs`「第 4 条（第 4 轮审查）」、`studio.test.mjs`「第 4 轮审查」、`leftovers.test.mjs`「第 4 条（魚缸验收）」、`test_port_ojou_gate.py` 的 `test_round4_exact_code_and_thread_preflight`；正式版副本 `ojou-gate-repro.mjs` 多 9 项（魚缸验收那项：f1c255d 的副本失败、这一版通过）（第 3 轮修完的副本 8 项失败，这一轮的副本全过），其中一项照她打开引用回覆以后的样子（type 19、`message_reference` 指着这次发问、内容不带编号）确认认得出来，没引用但带编号的也认得出来。假 Discord 的频道查询补上 `type`（关卡会先查频道）。
 
 ## 第 10 条：按服务器分工作区（没做）
 

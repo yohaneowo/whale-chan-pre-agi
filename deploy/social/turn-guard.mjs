@@ -779,7 +779,48 @@ export function repeatsToolText(text, sent) {
 	if (!earlier.length) return false;
 	const mine = plainText(text);
 	if (!mine) return true;
-	return earlier.some((row) => row === mine);
+	return earlier.some((row) => row === mine) || restatesToolText(mine, earlier);
+}
+
+// 魚缸验收（2026-11-29）：工具送了「1 到 100 有 25 個質數，檔案在這」＋档案以后，最后又多一句「已經傳了，有 25 個質數」。
+// 字不一样，全文等价抓不到。只在这种「交件的话＋把工具说过的事再讲一次」才算重复，而且要同时满足：
+//   - 有交件的话（已經傳了、傳好了、檔案在這、在上面、附上、請查收……），没有就照旧只认一模一样（不猜意思）；
+//   - 不长（60 字以内）、不是问句（有问号就是在问新的事）；
+//   - 每个数字（含正负号、小数、百分比）、英文字、提及、网址，工具都说过（+100 跟 100 一样，跟 -100 不一样）；
+//   - 拿掉交件的话与语气词以后，剩下的中文：单一个字要在工具的字里出现过，两个字以上的每两个相邻的字都要在
+//     工具的话里相邻出现过（「下午五點」的「午五」工具没说过，就不算）。「不過」「漏了」这类新的话都过不了。
+const DELIVERY =
+	/已[經经]|[傳传发發](?:好|了|給|给|上去|過|过)|附(?:上|好|檔|档|了)|(?:檔案|档案|檔|档|文件)(?:在|放)|上面|如上|查收/u;
+const FILLER =
+	/已[經经]|[傳传发發](?:好了|好|了|給你|给你|上去|過了|过了|過|过)|附(?:上了|上|好了|好|檔|档|了)|檔案|档案|文件|請查收|请查收|查收|在上面|上面|如上|給你|给你|在這裡|在这里|這裡|这里|在這|在这|這邊|这边|放在|[我你妳都就也好了喔哦噢囉啰咯啦呢吧呀啊喲唷嗯欸誒哈]/gu;
+const FACT = /<@[!&]?\d+>|https?:\/\/\S+|[+\-−]?\d+(?:\.\d+)?%?|[a-z]+/gu;
+const factOf = (token) => token.replace(/^[+]/u, '').replace(/^−/u, '-');
+const hanRuns = (text) =>
+	text
+		.replace(FACT, ' ')
+		.split(/[^\p{Script=Han}]+/u)
+		.filter(Boolean);
+function restatesToolText(mine, earlier) {
+	if ([...mine].length > 60 || /\?/u.test(mine) || !DELIVERY.test(mine))
+		return false;
+	const said = earlier.join('\n');
+	const facts = new Set((said.match(FACT) ?? []).map(factOf));
+	if (!(mine.match(FACT) ?? []).every((token) => facts.has(factOf(token))))
+		return false;
+	const chars = new Set();
+	const pairs = new Set();
+	for (const run of hanRuns(said)) {
+		const list = [...run];
+		list.forEach((char, index) => {
+			chars.add(char);
+			if (index) pairs.add(list[index - 1] + char);
+		});
+	}
+	return hanRuns(mine.replace(FACT, ' ').replace(FILLER, ' ')).every((run) => {
+		const list = [...run];
+		if (list.length === 1) return chars.has(list[0]);
+		return list.slice(1).every((char, index) => pairs.has(list[index] + char));
+	});
 }
 
 // ---- 送答前核对的 Discord 查询（#86 第 3 条） ----

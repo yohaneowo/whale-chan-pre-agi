@@ -405,3 +405,55 @@ test('#86 第 4 条（第 4 轮审查）：句尾的问号算数（问句跟直�
 	);
 	assert.equal(repeatsToolText('好喔！', ['好喔']), true, '惊叹号照旧不算');
 });
+
+// 魚缸验收（2026-11-29）：工具送了「结论＋档案」以后，最后又多一句换了字的「已經傳了，有 25 個質數」。
+test('#86 第 4 条（魚缸验收）：说「已经传了」又把工具说过的事换句话讲一次：算重复；多了新资讯照送', async () => {
+	const { repeatsToolText } = await import('./turn-guard.mjs');
+	const tool = [
+		'1 到 100 有 25 個質數，檔案在這\n2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97',
+	];
+	for (const text of [
+		'已經傳了，有 25 個質數',
+		'已經傳了，有25個質數',
+		'傳好了～1 到 100 有 25 個質數喔',
+		'檔案在上面，有 25 個質數',
+		'已經傳了',
+		'檔案在這了喔',
+	])
+		assert.equal(repeatsToolText(text, tool), true, text);
+	for (const text of [
+		'已經傳了，有 26 個質數',
+		'已經傳了，不過 1 不算質數',
+		'已經傳了，最大的是 97，最小的是 2，但我漏了 101',
+		'已經傳了，下次可以算到 1000',
+		'有 25 個質數',
+		'已經傳了，要不要也算 1 到 200？',
+	])
+		assert.equal(repeatsToolText(text, tool), false, text);
+	// 上一轮不能误判的：时间、正负号、中间的标点、提及不同。
+	const meet = ['改到下午 3 點，檔案在這'];
+	assert.equal(repeatsToolText('已經傳了，改到下午 5 點', meet), false);
+	assert.equal(repeatsToolText('已經傳了，改到下午五點', meet), false);
+	assert.equal(repeatsToolText('已經傳了，改到下午 3 點', meet), true);
+	assert.equal(
+		repeatsToolText('已經傳了，是 -100', ['結果是 +100，檔案在這']),
+		false,
+	);
+	assert.equal(
+		repeatsToolText('已經傳了，是 100', ['結果是 +100，檔案在這']),
+		true,
+	);
+	assert.equal(
+		repeatsToolText('已經傳了，叫 <@1000000000000000002> 來', [
+			'叫 <@1000000000000000005> 來，檔案在這',
+		]),
+		false,
+	);
+	assert.equal(
+		repeatsToolText('已經傳了，選 B、C', ['選 BC，檔案在這']),
+		false,
+	);
+	// 没有「已经传了」这类话的，照旧只认一模一样（不猜意思）。
+	assert.equal(repeatsToolText('甲，乙', ['甲乙']), false);
+	assert.equal(repeatsToolText('有 25 個質數', tool), false);
+});

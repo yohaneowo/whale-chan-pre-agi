@@ -945,6 +945,26 @@ check('第 4 轮审查：画室一轮看过九件以上作品，还没交的不�
 	return problems;
 });
 
+check(
+	'魚缸验收：工具送了结论＋档案以后，「已經傳了，有 25 個質數」算重复；多了新资讯的照送',
+	async () => {
+		const problems = [];
+		const tool = [
+			'1 到 100 有 25 個質數，檔案在這\n2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97',
+		];
+		if (!tg.repeatsToolText('已經傳了，有 25 個質數', tool))
+			problems.push('「已經傳了，有 25 個質數」没被当成重复（会多送一句）');
+		for (const text of ['已經傳了，有 26 個質數', '已經傳了，不過 1 不算質數'])
+			if (tg.repeatsToolText(text, tool))
+				problems.push(`有新资讯的「${text}」被吞掉了`);
+		if (
+			tg.repeatsToolText('已經傳了，改到下午 5 點', ['改到下午 3 點，檔案在這'])
+		)
+			problems.push('「下午 3 點→5 點」被当成重复');
+		return problems;
+	},
+);
+
 let failed = 0;
 for (const { name, run } of checks) {
 	if (values.only && !name.includes(values.only)) continue;
