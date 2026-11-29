@@ -59,6 +59,21 @@
 
 部署（还没做，要主人同意）：VM 上用 root `python3 port_ojou_gate.py release <新名字> <仓库根目录>`（从 current＝`…-l779` 做，只差 5 个档），`freeze.py select` 切换、重启 dsh；`deploy/lock/deploy.sh` 换成这一版。回滚：`freeze.py select` 切回 `…-l779` 再重启。
 
+## 第 4 轮审查修的（Sol 复验，2026-11-29）
+
+还是用 [`port_ojou_gate.py`](port_ojou_gate.py) 从现行 `…-l779` 往上叠（一样只差 5 个档）。**主人的决定（2026-11-29）：大小姐那边打开「引用回覆」（AstrBot 的 `reply_with_quote`）**，她的回答会挂回覆指着小鲸鱼的发问；小鲸鱼以精确回覆为主，这次的编号当备援。
+
+- **High**：以前只挡「新开跟她的私讯」，拿到现有的私讯频道 ID 就直接送。现在 `guardOjousamaRest` 送到任何频道（讯息、改讯息、讨论串）都先查频道（`channelInfo`）：私讯就看收件人，有她就不送（工具和桥接都是）；查不出来（查询失败、没有 `type`、私讯没有收件人）也不送（`OJOUSAMA_UNKNOWN`）。频道属于哪个服务器、一对一私讯的收件人不会变，查到就记着；群组私讯每次重查。
+- 她的身分组不再快取 10 分钟，每次照当下查到的算。
+- 附件说明（`attachments[].description`）、讨论串或频道改名（`PATCH /channels/…` 的 `name`、`topic`）也过关卡。
+- 群友回覆她的讯息时，`studio.mjs` 的 `quotedOf` 不给她的原文（画室判断只知道「回覆 Claude大小姐的讯息」）。
+- 编号精确比对：前后再接英文字母或数字的是别的编号（以前拿掉空白后用「包含」比）。
+- `repeatsToolText`：句尾的问号算数（问句跟直述句不一样）。
+- 画室每件作品最后看的版本超过 8 件时，只丢最早一件交不了的（贴过或旧稿），不挤掉还没交的。
+- `discord_create_thread` 在一般频道先用关卡的 `ojousamaPreflight`（只检查、不送）验第一句，过了才开讨论串，不留下空的讨论串。
+
+测试（修前全部失败、修后全部通过）：`ojousama-gate.test.mjs`「第 4 轮审查」5 项、`leftovers.test.mjs`「第 4 条（第 4 轮审查）」、`studio.test.mjs`「第 4 轮审查」、`test_port_ojou_gate.py` 的 `test_round4_exact_code_and_thread_preflight`；正式版副本 `ojou-gate-repro.mjs` 多 8 项（第 3 轮修完的副本 8 项失败，这一轮的副本全过），其中一项照她打开引用回覆以后的样子（type 19、`message_reference` 指着这次发问、内容不带编号）确认认得出来，没引用但带编号的也认得出来。假 Discord 的频道查询补上 `type`（关卡会先查频道）。
+
 ## 第 10 条：按服务器分工作区（没做）
 
 要真的分开，不只是换资料夹：
