@@ -17,6 +17,9 @@ const ID = /^\d{5,25}$/;
 // 出处写成 Obsidian inline 栏位，指回原文帐本的讯息 id。
 const sources = (ids) =>
 	ids?.length ? ` (src:: ${ids.map(String).join(', ')})` : '';
+// 程式写在一条笔记最后面的栏位：人物卡「 (importance:: n)[ (src:: …)] ^n…」；事实、提议、日记「[ (src:: …)][ ^j…]」。
+const TAIL =
+	/ \(importance:: \d\)(?: \(src:: ([\d, ]+)\))? \^n[0-9a-f]+$| \^n[0-9a-f]+$|(?: \(src:: ([\d, ]+)\))?(?: \^j[0-9a-f]+)?$/;
 const clean = (text, max) =>
 	String(text ?? '')
 		.replace(/\s+/g, ' ')
@@ -154,19 +157,26 @@ export class NotesStore {
 		return added.map((line) => this.noteText(line));
 	}
 
-	// 「2026-10-28 文字 (importance:: 3) (src:: 123, 456) ^nabc」只取文字。
+	// 「2026-10-28 文字 (importance:: 3) (src:: 123, 456) ^nabc」只取文字：只拿掉程式写在最后面的那段，
+	// 正文里看起来像栏位的字（例如群友打的「(src:: …)」）照样留着，是普通文字（第 3 轮审查）。
 	noteText(line) {
-		return line
+		return String(line ?? '')
 			.replace(/^\d{4}-\d{2}-\d{2} /, '')
-			.replace(/ \(importance:: \d\)/, '')
-			.replace(/ \(src:: [\d, ]+\)/, '')
-			.replace(/ \^[nj][0-9a-f]+$/, '')
+			.replace(TAIL, '')
 			.trim();
 	}
 
-	// 这一条是从哪几则讯息整理来的（原文帐本的讯息 id）。
+	// 这一条是从哪几则讯息整理来的（原文帐本的讯息 id）：只认程式写在最后面的那段（正文经过 clean() 不会有 ^，
+	// 人物卡结尾的「(importance:: n) (src:: …) ^n…」只可能是程式写的；事实、提议、日记的 (src:: …) 在最后面）。
+	// 正文里看起来像出处的字不算（以前取第一个 (src:: …)，正文里假的出处会盖过真正的）。
+	// 部署的 release 另外把出处存进结构化栏位（port_memory_rules.py 的 noteEntry）。
 	noteSources(line) {
-		return /\(src:: ([\d, ]+)\)/.exec(line)?.[1].split(/,\s*/) ?? [];
+		return (
+			TAIL.exec(String(line ?? ''))
+				?.slice(1)
+				.find((group) => group !== undefined)
+				?.split(/,\s*/) ?? []
+		);
 	}
 
 	// 一条整理出来的笔记在被带进聊天之前，先用原文帐本核对出处：

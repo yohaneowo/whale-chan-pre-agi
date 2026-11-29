@@ -224,7 +224,10 @@ export const inWindow = (at, plan) =>
 //     GUILD_CREATE（重连或新加入服务器时送来）作废那个服务器：断线期间漏掉的权限变动不会沿用旧的「公开」。
 //   - 还没载入、载入失败、API 出错、回的东西不对：一律当成不公开。载入失败时把那个服务器原本的快取也作废。
 //   - 作废之后才回来的旧请求（载入途中被作废、讨论串删掉以后才到的回应）：结果不用，不让快取复活。
-//   - 讨论串（含论坛贴文）跟着上层频道「现在」的状态；私人讨论串不公开。
+//   - 讨论串（含论坛贴文）跟着上层频道「现在」的状态；私人讨论串不公开。讨论串不在服务器的频道清单里，要另外问
+//     （warmChannel）；问到了才算查证过（verified）。闸道重新连上（READY、RESUMED）或送来 GUILD_CREATE 之后，
+//     断线期间可能漏掉 THREAD_DELETE：之前查证过的讨论串全部改成没查证（不算公开），在背景重新问 Discord，
+//     问到还在才又算公开；问不到（404）就记成删掉，之后不再问。（第 3 轮审查）
 //   - 别的服务器的公开频道也算（主人 2026-11-29 的决定）：知道的服务器（收过讯息、闸道送来过）都会载入。
 export class ChannelVisibility {
 	constructor(fetch, { ttl = 600_000, now = Date.now } = {}) {
@@ -254,8 +257,9 @@ export class ChannelVisibility {
 		const id = String(channelId);
 		const row = this.channels.get(id);
 		if (!row || this.removed.has(id) || !this.fresh(row.guildId)) return false;
+		// 讨论串要这次连线以后向 Discord 查证过（重连后还没重新问到的，不算公开）。
 		if (row.thread)
-			return !row.privateThread && row.parentId !== id
+			return row.verified === true && !row.privateThread && row.parentId !== id
 				? this.isPublic(row.parentId) &&
 						this.guildOf(row.parentId) === row.guildId
 				: false;
@@ -345,6 +349,17 @@ export class ChannelVisibility {
 		this.generation += 1;
 		for (const id of new Set([...this.guilds.keys(), ...this.known]))
 			this.invalidate(id, { reload });
+		this.recheckThreads();
+	}
+
+	// 重连以后：断线期间可能漏掉 THREAD_DELETE。查证过的讨论串（guildId 不给就是全部服务器的）改成没查证，
+	// 在背景重新问 Discord；问到还在才又算公开。
+	recheckThreads(guildId) {
+		for (const [id, row] of this.channels)
+			if (row.thread && (!guildId || row.guildId === String(guildId))) {
+				row.verified = false;
+				void this.warmChannel(id);
+			}
 	}
 
 	// Discord 闸道事件：频道、讨论串、角色、服务器有变动，或闸道重新连上：作废，回传 true。
@@ -380,6 +395,8 @@ export class ChannelVisibility {
 		if (event.t === 'GUILD_CREATE' || event.t === 'GUILD_UPDATE') {
 			this.track(data.id);
 			this.invalidate(data.id);
+			// GUILD_CREATE 是重连或服务器恢复时送来的：那个服务器的讨论串也要重新查证。
+			if (event.t === 'GUILD_CREATE') this.recheckThreads(data.id);
 			return true;
 		}
 		if (event.t === 'GUILD_DELETE') {
@@ -453,18 +470,31 @@ export class ChannelVisibility {
 	}
 
 	// 讨论串不在频道清单里：另外问一次（公开讨论串跟着上层频道，私人讨论串不公开）。
-	// 问的途中讨论串被删、服务器被作废、闸道重连：回来的结果不用。
+	// 问的途中讨论串被删、服务器被作废、闸道重连：回来的结果不用。重连后还没重新查证的讨论串一定重问。
 	async warmChannel(channelId) {
 		const id = String(channelId ?? '');
 		if (!/^\d{5,25}$/u.test(id) || this.removed.has(id)) return;
 		const known = this.channels.get(id);
-		if (known && (!known.thread || this.fresh(known.guildId))) {
+		if (
+			known &&
+			(!known.thread || (known.verified === true && this.fresh(known.guildId)))
+		) {
 			if (!this.fresh(known.guildId)) await this.warm(known.guildId);
 			return;
 		}
 		const generation = this.generation;
 		try {
-			const channel = await this.fetch(`/channels/${id}`);
+			let channel;
+			try {
+				channel = await this.fetch(`/channels/${id}`);
+			} catch (error) {
+				// Discord 说这个频道不存在（404 Unknown Channel）：记成删掉，之后不再问、不再算公开。
+				if (/\b404\b|10003/u.test(String(error?.message ?? error))) {
+					this.channels.delete(id);
+					this.removed.add(id);
+				}
+				throw error;
+			}
 			if (channel?.id !== id || !channel.guild_id) return;
 			const guildId = String(channel.guild_id);
 			const epoch = this.epochs.get(guildId) ?? 0;
@@ -484,11 +514,13 @@ export class ChannelVisibility {
 				guildId,
 				name: channel.name,
 				thread: true,
+				// 这次连线以后向 Discord 查证过（重连时改成 false，重问到才又是 true）。
+				verified: true,
 				privateThread: channel.type !== 10 && channel.type !== 11,
 				parentId: String(channel.parent_id ?? ''),
 			});
 		} catch {
-			/* 问不到就当成不公开。 */
+			/* 问不到就当成不公开（重连后还没查证的讨论串维持没查证）。 */
 		}
 	}
 }

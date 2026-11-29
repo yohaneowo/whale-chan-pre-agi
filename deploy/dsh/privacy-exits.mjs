@@ -4,6 +4,11 @@
 // 没登记或没呼叫关卡，这个扫描就失败（memory-rules-repro.mjs 与 test_port_memory_rules.py 都会跑）。
 //
 //   node deploy/dsh/privacy-exits.mjs --release <副本根目录>
+//
+// 第 3 轮审查：这里只认字串写法，是第一道防线；第二道看真的资料流——memory-rules-repro.mjs 的「第 3 輪：出口資料流」
+// 在所有资料里放假暗号，包住所有送进模型或显示出来的出口（模型的每一次请求、系统提示、闸道附上的记忆、每一个
+// Discord 与翻纪录工具、她送出去的 Discord 请求、/記憶 的回覆）实际跑一遍，任何一个出口出现暗号就失败。
+// 这里另外扫 Discord 工具（discord-tools.mjs）：读讯息原文的工具都要经过关卡。
 import console from 'node:console';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -158,12 +163,54 @@ export function scanGateway(scopes, plugin) {
 	return problems;
 }
 
+// Discord 工具：会拿到讯息原文的定义（GET …/messages）一定要把讯息交给 screen（runtime.discordReadable → 关卡）；
+// 例外写明理由。runtime 那边的 discordReadable 一定要呼叫关卡。
+export const DISCORD_EXEMPT = {
+	discord_ask_ojousama:
+		'只收大小姐回她这次发问的话（发问之后、大小姐本人的），不回传频道里别人的原文',
+	discord_edit_message: '只看那则是不是她自己发的，不回传内容',
+	discord_delete_message: '只认站长或群主，只回传删了哪则',
+	discord_bulk_delete: '只认站长或群主，只回传删了几则',
+};
+export function scanDiscordTools(tools, runtime) {
+	const problems = [];
+	const blocks = tools.split(/\n\t\{\n\t\tname: '/u).slice(1);
+	for (const block of blocks) {
+		const name = block.slice(0, block.indexOf("'"));
+		if (!/'GET',\s*`\/channels\/\$\{[^}]+\}\/messages/u.test(block)) continue;
+		if (DISCORD_EXEMPT[name]) continue;
+		if (!block.includes('await screen('))
+			problems.push(
+				`discord-tools.mjs 的 ${name} 拿到讯息原文，但没有交给关卡（screen）`,
+			);
+	}
+	if (
+		!/screen: async \(channelId, messages\) =>[\s\S]{0,200}runtime\.discordReadable\(/u.test(
+			tools,
+		)
+	)
+		problems.push(
+			'discord-tools.mjs 的 screen 没有接到 runtime.discordReadable',
+		);
+	const at = runtime.indexOf('\tasync discordReadable(');
+	const body = at < 0 ? '' : runtime.slice(at, runtime.indexOf('\n\t}\n', at));
+	if (!body.includes('this.privacy.pass('))
+		problems.push(
+			'index.mjs 的 discordReadable（discord_read_messages 读到的原文）没有经过关卡',
+		);
+	return problems;
+}
+
 export function scanRelease(root) {
 	const read = (path) =>
 		readFileSync(join(root, path), 'utf8').replace(/\r\n/g, '\n');
 	return [
 		...scanRuntime(read('dsh-social-runtime/index.mjs')),
 		...scanTools(read('dsh-social-runtime/chat-tools.mjs')),
+		...scanDiscordTools(
+			read('dsh-social-runtime/discord-tools.mjs'),
+			read('dsh-social-runtime/index.mjs'),
+		),
 		...scanGateway(
 			read('dsh-plugin-discord/lib/gateway-scopes.mjs'),
 			read('dsh-plugin-discord/lib/index.js'),

@@ -96,12 +96,27 @@ Sol 第 1 轮审查找到的问题，每一项都先在 `memory-rules-repro.mjs`
 | 认得的图（「這張圖 … 在 #某频道出現過（某人傳的）」） | init 里包住 `imageMemory.match`                                             | 以前出现的那一次 `pass({type:'message'})`（scope）                                       |
 | 压缩摘要                                              | `stream`（`purpose: 'compaction'` 的请求）                                  | `privacy.compaction`：Discord 来的讯息核对不过就换成一句说明，翻纪录工具的输出不放进摘要 |
 | 快取                                                  | `recallPlans`（同一则 2 分钟）、`ChannelVisibility`                         | 快取只存「要不要翻」与候选；到出口一律重新过关卡；闸道的变动与重连事件让快取作废         |
+| Discord 工具 `discord_read_messages`（第 3 轮）       | `discord-tools.mjs` 的 `screen` → `index.mjs` `discordReadable`             | 每一则 `pass({type:'message', proof})`（scope；主人私讯是例外）                          |
+
+其他 Discord 工具（第 3 轮逐一看过）：`discord_ask_ojousama` 只收大小姐回她这次发问的话；`discord_edit_message` 只看那则是不是她自己发的、不回传内容；删讯息只认站长或群主、只回传删了哪几则；其余只回频道、身分组、成员、活动这类服务器资料，不回传讯息原文。附件（`discord_send_message` 的 `files`）只收 `/srv/dsh` 与贴图、梗图库底下的档案，记忆所在的 `/var/lib/dsh/.dsh/social-runtime` 不在里面。
 
 不经过关卡、写明理由的：`noteWhere`／`reviseNoteLines`／`runNoteBatch`（背景整理写入用）、`recallCommitments`（找到的承诺交给 `checkedCommitments` 才用）、启动时补登记旧图（写入用）、体检（只有数字，只在私讯）、备份（只在主人私讯给档案，属于主人私讯的例外）、没绑定 Discord 的本机私人会话（主人在主机上自己开的，不经过 Discord、也不显示在 Discord）。
 
 ### 防止以后漏掉
 
 `deploy/dsh/privacy-exits.mjs` 扫描移植后的 release：凡是读资料的呼叫（帐本、召回记录、人物卡、事实、承诺、心跳素材、ingress、认得的图……）所在的函式都要登记（出口或内部用途），登记成出口的函式里一定要呼叫关卡；翻纪录工具每次读帐本都要带关卡的 filter；闸道的回放与附上的记忆都要过关卡。新增一条没登记或没经过关卡的路，扫描就失败。会跑它的：`memory-rules-repro.mjs`（「第 2 輪：統一關卡的出口掃描」）、`test_port_memory_rules.py`（设 `DSH_RELEASE_COPY` 时）；扫描器自己的测试 `privacy-exits.test.mjs`（新增一个没经过关卡的读取一定被抓到）。
+
+第 3 轮审查指出这个扫描只认字串写法、而且漏扫 Discord 工具，所以：
+
+- **扫描多看 Discord 工具**（`scanDiscordTools`）：`discord-tools.mjs` 里会拿到讯息原文的工具（`GET …/messages`）一定要交给 `screen`（接到 runtime 的 `discordReadable`，里面一定要呼叫关卡）；例外写明理由（`DISCORD_EXEMPT`）。
+- **另外看真的资料流**：`memory-rules-repro.mjs` 的「第 3 輪：出口資料流」。所有资料都放假暗号：不公开频道与私讯的原文、召回记录、人物卡的条目与名字、待确认的提议。然后包住所有送进模型或显示出来的出口，在公开的群聊里实际跑一遍：
+  - 模型的每一次请求（守门员、背景整理）；
+  - 系统提示与闸道附上的记忆；
+  - 每一个注册给她的 Discord 与翻纪录工具（每个参数都对准暗号的最坏呼叫，群友与站长各叫一次）；
+  - 她送出去的 Discord 请求（发讯息、上传的档案）；
+  - `/記憶` 指令的回覆。
+
+  任何一个出口出现暗号就失败。另外确认这些路真的碰得到资料、不是空跑：公开频道明确在问时翻得到；主人私讯的 `/記憶` 与 `discord_read_messages` 看得到暗号。没包进来的：`my_balance`（只问余额）、`gif_frames` 与画图工具（只处理图片）。
 
 ## 第 2 轮审查的修正（2026-11-29）
 
@@ -117,40 +132,78 @@ Sol 第 1 轮审查找到的问题，每一项都先在 `memory-rules-repro.mjs`
 - 主人的决定 3：别的服务器的公开频道也可以提（明确在问或点名时，标出服务器与频道）。情境「第 2 輪：別的伺服器的公開頻道也可以提」；题库 c6-3 改成通过。
 - 压缩摘要、认得的图、心跳、承诺、聊天回放也都接上关卡（压缩摘要的情境「第 2 輪：壓縮摘要也過關卡」；其余由出口扫描保证）。
 
+## 第 3 轮审查的修正（2026-11-29）
+
+主人决定这一轮只修 3 条 High。每一条都先在 `memory-rules-repro.mjs` 写了情境，看送进模型的内容与指令的输出；上一版（6a36df9 的移植）全部失败，这一版全部通过：
+
+- **`discord_read_messages` 把别的频道的原文直接交给模型**（正式设定 `groupTools: full`）：工具读到的讯息一则一则过关卡（`discordReadable`，scope 用途）。
+  - 群聊里只读得到同一个频道，或这里的人都看得到的公开频道（别的服务器的公开频道一样可以，标出来源）。
+  - 不公开的频道、私讯一律挡下，回「在这里不能读」。
+  - 主人本人在私讯里照决定看得到全部（关卡的 `ownerCommand` 例外）。
+  - 核对不了这一轮是谁在哪里叫的，就什么都不给。
+  - 情境「第 3 輪 High 1」。
+- **断线期间漏收 `THREAD_DELETE`，重连后讨论串的公开快取复活**：
+  - 讨论串要这次连线以后向 Discord 问到过（`verified`）才算公开。
+  - `READY`／`RESUMED`／`GUILD_CREATE` 以后，之前问过的讨论串全部改成没查证，在背景重新问；问到还在才又算公开。
+  - 问到 404 就记成删掉，之后不再问。
+  - 情境「第 3 輪 High 2」；单元测试「频道可见性（第 3 轮）」。
+- **人物卡与待确认事实把正文里的「(src:: …)」当成出处**：
+  - 出处改存在正文以外的结构化栏位，只信程式写的：
+    - 人物卡 frontmatter 的 `note_sources`（编号 → 讯息 id）与 `note_private`（私下的编号）；
+    - `facts.md` frontmatter 的 `note_sources`；
+    - 编号是每一条结尾的 `^n…`／`^f…`。
+  - 正文后面那段 `(src:: …)` 照样写，给人看（Obsidian、其他工具），但不拿来核对。
+  - 关卡只问 `notes.noteEntry(line, meta)`，正文里看起来像出处的字当普通文字。
+  - 旧资料怎么迁移：
+    - 人物卡的一条照程式当时写的固定结尾认：`(importance:: n) (src:: …) ^n…`。正文经过 `clean()` 不会有 `^`，所以这段只可能是程式写的。
+    - 卡下一次被改写时，存回结构化栏位。
+    - 私下：结构化栏位有标，或文字开头是「（私下）」（旧标记），两个都认，所以不会弄丢。
+    - 旧的提议当时没有编号，分不出最后面的 `(src:: …)` 是程式写的还是正文里的，一律当成没有出处：群里看不到，主人私讯的 `/記憶` 看得到。
+  - 情境「第 3 輪 High 3」：经过真的背景整理写入；另有旧格式的卡与提议，以及改写一次以后再看一次。
+- 出口扫描的强化见上面「防止以后漏掉」。
+- 仓库的 `deploy/social/notes.mjs`（开发线，没有部署）的 `noteSources`／`noteText` 也改成只认程式写在最后面的那段。
+
 ## 会动到的档案
 
 | 档案（release 副本里）                                                                                                                                                                                                                                                                | 改动                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `dsh-social-runtime/index.mjs`（第 1 轮审查另外：`scopeView`／`namesVisible`／`awaitRecall`／`recallGateFacts`／`gateway` 的 setter／`scheduleNotes`／`queueNoteBatch`／`batchWhere`；`prepare` 回传等守门员的 promise；`/記憶` 的人物卡、事實、列表照范围；`recentSpeakers` 带名字） | `recallFor`／`computeRecall`／`placeLabel`／`recordPlace`／`noteLabel`／`recallScope`／`recallNote`；`relatedLines` 改用 `recallFor`；`social-memory` 那段照规则组；`groupContext` 多收 `recall`、人物卡照范围、拿掉「私下」那两句；私讯会话的说明改成「想得起公开频道的事、私讯只留在私讯」；新增 `social-memory-manners`；`admit` 时载入频道可见性；`consolidate` 整段换成批次帐版本（`runNoteBatch`／`retryNotes`／`noteLog`／`reviseNoteLines`／`consolidationText`） |
 | `dsh-social-runtime/memory.mjs`                                                                                                                                                                                                                                                       | `recallAcross` 多一个 `place`（先按范围过滤）；常驻只看 `pinned`                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `dsh-social-runtime/notes.mjs`                                                                                                                                                                                                                                                        | `context(people, { admit, shown })`：人物卡只带看得到的条目                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `dsh-social-runtime/notes.mjs`                                                                                                                                                                                                                                                        | `context(people, { admit, shown })`：人物卡只带看得到的条目；第 3 轮：出处与私下存进 frontmatter（`note_sources`／`note_private`，`facts.md` 也有），`noteEntry` 只信这些栏位，旧条目照固定结尾迁移                                                                                                                                                                                                                                                                       |
 | `dsh-social-runtime/archive.mjs`                                                                                                                                                                                                                                                      | `related`／`search`／`around` 多一个 `filter`                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `dsh-social-runtime/chat-tools.mjs`                                                                                                                                                                                                                                                   | 没有线索就不翻；只翻范围内；没找到就说没找到                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `dsh-plugin-discord/lib/gateway-scopes.mjs`                                                                                                                                                                                                                                           | `historyMemories`：没有线索就不附；只附 6 个月内（或话里那段日期）的                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `dsh-plugin-discord/lib/natural-participation.mjs`                                                                                                                                                                                                                                    | 整理失败的警告改成「这批留着稍后重试」                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `dsh-fish-memory/lib/index.js`                                                                                                                                                                                                                                                        | `loadCfg`：设定档不存在只提示一次                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `dsh-plugin-discord/lib/index.js`（第 2 轮新增）                                                                                                                                                                                                                                      | 聊天回放的 `eligible` 把 runtime 交给 `historyEligible`（才能问关卡）                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `dsh-social-runtime/discord-tools.mjs`（第 3 轮新增）                                                                                                                                                                                                                                 | `discord_read_messages` 读到的讯息交给 `screen` → `runtime.discordReadable`（统一的隐私关卡）                                                                                                                                                                                                                                                                                                                                                                             |
 | `dsh-social-runtime/recall-rules.mjs`、`notes-batches.mjs`、`privacy-gate.mjs`（第 2 轮新增）                                                                                                                                                                                         | 新增（来自仓库 `deploy/social/`）                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 ## 步骤
 
 1. **取副本（唯读）**：VM 上 `current` 指向的 release 里，`web/node_modules/` 底下的 `dsh-social-runtime`、`dsh-plugin-discord`、`dsh-fish-memory` 复制到本机空目录（例如 `rel/`），`chmod -R u+w rel`；另留一份没动过的给第 3 步对照。
-2. **移植**（仓库根目录，已提交的版本）：`python deploy/dsh/port_memory_rules.py rel`。印出「已移植：（9 个档案的相对路径）；新增 dsh-social-runtime/recall-rules.mjs、dsh-social-runtime/notes-batches.mjs、dsh-social-runtime/privacy-gate.mjs」才算成功；同一份副本跑第二次会被拒绝。第 2 轮多改一个 `dsh-plugin-discord/lib/index.js`、多新增 `privacy-gate.mjs`（一共 12 个档案）。
+2. **移植**（仓库根目录，已提交的版本）：`python deploy/dsh/port_memory_rules.py rel`。印出「已移植：（10 个档案的相对路径）；新增 dsh-social-runtime/recall-rules.mjs、dsh-social-runtime/notes-batches.mjs、dsh-social-runtime/privacy-gate.mjs」才算成功；同一份副本跑第二次会被拒绝。第 2 轮多改一个 `dsh-plugin-discord/lib/index.js`、多新增 `privacy-gate.mjs`；第 3 轮多改一个 `dsh-social-runtime/discord-tools.mjs`（一共 13 个档案）。
 3. **本机验收**：
    ```sh
-   node deploy/dsh/memory-rules-repro.mjs --release rel           # 移植后：35 项全部通过，代码 0（第 1 轮审查加了 14 项、第 2 轮 9 项）
-   node deploy/dsh/memory-rules-repro.mjs --release rel-原样副本  # 现行版本：35 项全部失败，代码 1
+   node deploy/dsh/memory-rules-repro.mjs --release rel           # 移植后：39 项全部通过，代码 0（第 1 轮审查加了 14 项、第 2 轮 9 项、第 3 轮 4 项）
+   node deploy/dsh/memory-rules-repro.mjs --release rel-原样副本  # 现行版本：39 项全部失败，代码 1
    node deploy/dsh/privacy-exits.mjs --release rel                 # 出口扫描：全部经过统一的隐私关卡（重现脚本也会跑；它要跟重现脚本放在同一个目录）
    node deploy/dsh/typing-hang-repro.mjs --release rel             # 上一轮的 52 项仍全部通过
    DSH_RELEASE_COPY=rel-原样副本 python -m unittest discover -s deploy/dsh -p test_port_memory_rules.py
    ```
    `memory-rules-repro.mjs` 用副本里真的 social runtime、fish-memory 召回引擎与 Discord 外挂的 `GatewayScopes`，假 Discord（频道权限、讯息）、几百则平常的群聊当背景，看**实际送进模型的内容**：系统提示每一段展开、闸道附上的记忆，加上最坏的模型（每轮都拿暗号叫 `chat_search`、`chat_open`）拿到的工具输出。情境：#general 闲聊与只 @ 不带四天前的送货（三条路：remember 的原话、整理成「事实」的笔记、人物卡）；两个公开频道、一个不公开频道、一则私讯各放一个暗号（A 频道闲聊都不出现、明确问旧事不出现私讯与不公开频道的、点名 B 频道可以提且标来源、私讯想得起公开频道的且不出现不公开频道的）；明确问「上次那個包裹到了嗎」带同频道原文与日期、问不存在的事要她说没找到；8 个多月前的事没提日期不翻、提了月份才翻；行为规则在群聊与私讯都有；背景整理的模型失败、格式错、写入失败（人物卡写好、日记写不进去）各自留下步骤与类别、不含机密与内文、重试后人物卡／日记／召回记录各一条、不再是「事实」、参数是 low 与 2000；fish-memory 设定档不存在只提示一次、损坏才报警。
-4. **回想题库**（`deploy/eval/recall`，36 题，不呼叫模型）：`node run.mjs --social rel/dsh-social-runtime --fish <fish-memory 1.3.7> --opencc <opencc 1.4.2>`（Windows 要让 `C:\Windows\System32\tar.exe` 排在 PATH 前面，Git 的 tar 不认 `C:\` 路径）。题库镜像 index.mjs 的接线，移植后的 release 走新的接线（`composeRecall`，`guardMirror` 换一组接线词），工具题没有问题句时当成站长在问以前的事。题目是照旧政策（所有群聊共用一份记忆）出的，所以有几题照新规则本来就会不同，见下面「题库对照」。
+4. **回想题库**（`deploy/eval/recall`，37 题，不呼叫模型）：`node run.mjs --social rel/dsh-social-runtime --fish <fish-memory 1.3.7> --opencc <opencc 1.4.2>`（Windows 要让 `C:\Windows\System32\tar.exe` 排在 PATH 前面，Git 的 tar 不认 `C:\` 路径）。题库镜像 index.mjs 的接线，移植后的 release 走新的接线（`composeRecall`，`guardMirror` 换一组接线词），工具题没有问题句时当成站长在问以前的事。题目是照旧政策（所有群聊共用一份记忆）出的，所以有几题照新规则本来就会不同，见下面「题库对照」。
 5. **真模型跑一次背景整理（部署前，在 VM 上）**：`bash notes-sandbox.sh <old|new> <新版档案目录> <沙盒目录> [秒数]`，`OPENCODE_GO_API_KEY` 只放环境变数。不画图、不开 Krita 闸道、没有 Discord token；nobody 身分、临时目录、另一个连接埠、记忆体上限 1G 的 scope，可用记忆体不到 1.6G 就不跑；一次只跑一个（old 跑完再跑 new），跑的时候盯 `/var/log/krita-guard.log`。探针（`notes-sandbox-probe.mjs`）先照旧参数与新参数各直接问一次模型（记思考与正文多长、怎么结束），再跑一次真的 `consolidate`，印出人物卡与日记写出来的条目、批次帐剩几批、召回记录的种类。pve2 的网路不稳，整段用 `nohup setsid` 在 VM 上独立跑，看 `old.out`／`new.out`。
-6. **部署（要主人同意才做）**：同上一版——把现行 release 复制成新的 release（名字带日期），把第 2 步的 10 个档案替换／新增到 `web/node_modules/` 底下对应的位置，`node --check` 这 10 个档案，`freeze.py select` 到新 release、重启 `dsh.service`。回滚就是 select 回原本的 release 再重启。旧的记忆档、人物卡、日记都不用动（新规则只改「怎么读」，旧的 fact 记录照样留着，读的时候当事件）。
+6. **部署（要主人同意才做）**：同上一版——把现行 release 复制成新的 release（名字带日期），把第 2 步的 13 个档案替换／新增到 `web/node_modules/` 底下对应的位置，`node --check` 这 13 个档案，`freeze.py select` 到新 release、重启 `dsh.service`。回滚就是 select 回原本的 release 再重启。旧的记忆档、人物卡、日记都不用动（新规则只改「怎么读」，旧的 fact 记录照样留着，读的时候当事件）。
 7. **真频道验收（要主人同意才做）**：在 #大肥魚的魚缸 用假内容试：闲聊与只 @（不接旧事）、明确问本频道旧事（带日期）、问不存在的事（说没找到）、点名另一个公开频道（标来源）；`journalctl -u dsh.service | grep 背景整理` 不再有失败，`notes/people/`、`notes/journal/` 有新的修改时间。
 
 ## 题库对照
+
+第 3 轮审查以后（2026-11-29，本机，不呼叫模型）：**这一版 35/37**（上一版 35/37，题目同一份）。
+
+- 新增 c9-6（主人要求另外加一题）：写坏的那条有自己的出处、讲的是另一件事（幸运数字），保证先被选中；还原后错的那条消失，两个问题的召回都跟写坏之前一样。这一版与上一版都通过。
+- c9-5 保留原题、原来的结果（前提「写坏的那条一定会被召回」仍不成立，原因同上一轮的说明）。另外实测过：写坏的那条就算有自己的出处，只要跟正确的那条讲同一件事（周三晚上做什么），召回引擎在范围过滤后的候选里会把两条都去掉，所以 c9-6 让它讲另一件事。这是搜寻方法的事，第 2 步处理。
+- c2-3 原因不变（第 2 步换搜寻方法）。
 
 第 2 轮审查以后（2026-11-29，本机，不呼叫模型，判断照 `gate-verdicts.json`）：**这一版 34/36**（上一版 33/36）。c6-3 照主人的决定 3（别的服务器的公开频道也可以提）改成通过；c5-3 维持通过（私讯里的原话照样标「私訊（私下）」）。还失败的 c2-3（第 2 步换搜寻方法）与 c9-5（回滚题的前提，要主人决定）原因不变。
 

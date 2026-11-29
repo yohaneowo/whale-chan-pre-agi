@@ -7,6 +7,7 @@
 //
 // 副本根目录底下要有 dsh-social-runtime、dsh-plugin-discord、dsh-fish-memory（VM 上 web/node_modules 底下那几个）。
 // 现行版本（没移植）应该大多失败；移植后（port_memory_rules.py）全部通过，代码 0。
+import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import console from 'node:console';
 import {
@@ -41,6 +42,7 @@ const engine = await load('dsh-fish-memory/lib/index.js');
 const { SocialRuntime } = await load('dsh-social-runtime/index.mjs');
 const { ArchiveStore } = await load('dsh-social-runtime/archive.mjs');
 const { chatTools } = await load('dsh-social-runtime/chat-tools.mjs');
+const { discordTools } = await load('dsh-social-runtime/discord-tools.mjs');
 const { GatewayScopes } = await load(
 	'dsh-plugin-discord/lib/gateway-scopes.mjs',
 );
@@ -188,8 +190,9 @@ function world() {
 	);
 	runtime.archive = new ArchiveStore(join(stateRoot, 'archive'));
 	const channels = CHANNELS.map((row) => ({ ...row }));
-	// down：API 故障；hold：某个路径先不回（情境决定什么时候放行，模拟晚到的回应）。
-	const api = { down: false, hold: new Map() };
+	// down：API 故障；hold：某个路径先不回（情境决定什么时候放行，模拟晚到的回应）；
+	// gone：在 Discord 上已经删掉的频道或讨论串（问了回 404）；sent：她送出去的请求（发讯息、上传档案……）。
+	const api = { down: false, hold: new Map(), gone: new Set(), sent: [] };
 	const channel = (id) => {
 		const row = channels.find((entry) => entry.id === id);
 		if (id === FORUM_POST)
@@ -223,9 +226,16 @@ function world() {
 	};
 	const guildOf = (id) => channels.find((row) => row.id === id)?.guild ?? GUILD;
 	runtime.discordRest = {
-		request: async (method, path) => {
+		request: async (method, path, body, files) => {
 			if (api.hold.has(path)) await api.hold.get(path);
 			if (api.down) throw new Error('Discord API 500');
+			if (method !== 'GET') {
+				api.sent.push({ method, path, body, files });
+				return { id: snowflake(Date.now()), channel_id: '0' };
+			}
+			const target = /^\/channels\/(\d+)/.exec(path)?.[1];
+			if (target && api.gone.has(target))
+				throw new Error('404 {"code": 10003}');
 			if (path === `/guilds/${GUILD2}`)
 				return {
 					id: GUILD2,
@@ -251,7 +261,14 @@ function world() {
 				return channels
 					.filter((row) => (row.guild ?? GUILD) === GUILD)
 					.map((row) => channel(row.id));
-			let match = /^\/channels\/(\d+)\/messages\/(\d+)$/.exec(path);
+			// 读一个频道最近的讯息（discord_read_messages）：新的在前面，跟 Discord 一样。
+			let match = /^\/channels\/(\d+)\/messages\?limit=(\d+)$/.exec(path);
+			if (match)
+				return [...messages.values()]
+					.filter((row) => row.channel_id === match[1])
+					.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? 1 : -1))
+					.slice(0, Number(match[2]));
+			match = /^\/channels\/(\d+)\/messages\/(\d+)$/.exec(path);
 			if (match) {
 				const row = messages.get(match[2]);
 				if (!row || row.channel_id !== match[1])
@@ -2377,6 +2394,482 @@ await scenario(
 				if (!seen.includes('SUM-KEEP-4141'))
 					problems.push('还在的讯息被拿掉了（只该拿掉核对不过的）');
 			}
+		} finally {
+			w.cleanup();
+		}
+	},
+);
+
+// ---------- 第 3 轮审查（判定一样看送进模型的内容与指令的输出） ----------
+// 注册给她的 Discord 工具（跟正式一样用 discordTools 建）；localize 与机密遮蔽照原样。
+const discordTool = (w, name) =>
+	discordTools(
+		w.runtime,
+		async (text) => text,
+		(text) => text,
+	).find((tool) => tool.name === name);
+const pause = (ms = 50) => new Promise((resolve) => setTimeout(resolve, ms));
+
+await scenario(
+	'第 3 輪 High 1：discord_read_messages 讀別的頻道也過關卡（群聊只讀這裡的人都看得到的；不公開頻道、私訊擋下；主人私訊照決定可以讀）',
+	async (problems) => {
+		const w = world();
+		try {
+			canaries(w);
+			const read = discordTool(w, 'discord_read_messages');
+			for (const author of [FRIEND, OWNER]) {
+				const seen = await turn(w, {
+					channelId: ROOM_A,
+					author,
+					text: '今天好熱喔',
+				});
+				for (const [channel, bit] of [
+					[SECRET_ROOM, 'PRIV-P-4444'],
+					[DM, 'PEACH-DM-3333'],
+				]) {
+					const out =
+						(await read.execute({ channel_id: channel }, { agent: seen.agent }))
+							.message ?? '';
+					if (out.includes(bit))
+						problems.push(
+							`群聊（${NAMES[author]}叫的）用 discord_read_messages 讀到 ${bit}，原文直接送進模型`,
+						);
+				}
+				const open =
+					(await read.execute({ channel_id: ROOM_B }, { agent: seen.agent }))
+						.message ?? '';
+				if (!open.includes('MANGO-B-2222'))
+					problems.push(
+						`群聊讀不到公開的 b-room（這裡的人都看得到的應該可以讀）：${open.slice(0, 80)}`,
+					);
+			}
+			const dm = await turn(w, {
+				channelId: DM,
+				author: OWNER,
+				text: '今天好熱喔',
+			});
+			const out =
+				(await read.execute({ channel_id: SECRET_ROOM }, { agent: dm.agent }))
+					.message ?? '';
+			if (!out.includes('PRIV-P-4444'))
+				problems.push(
+					`主人私訊裡 discord_read_messages 讀不到不公開頻道（主人決定可以讀）：${out.slice(0, 80)}`,
+				);
+		} finally {
+			w.cleanup();
+		}
+	},
+);
+
+await scenario(
+	'第 3 輪 High 2：斷線期間漏收 THREAD_DELETE，重連（READY、GUILD_CREATE）以後討論串要重新向 Discord 查證才算公開',
+	async (problems) => {
+		const ask = {
+			channelId: ROOM_A,
+			author: OWNER,
+			text: '論壇那篇說的暗號是什麼？',
+			probes: ['暗號', 'FORUM'],
+		};
+		for (const event of [
+			{ t: 'READY', d: { guilds: [{ id: GUILD }] } },
+			{ t: 'GUILD_CREATE', d: { id: GUILD } },
+		])
+			for (const deleted of [true, false]) {
+				const w = world();
+				try {
+					w.say(FORUM_POST, FRIEND, '論壇的暗號是 FORUM-6666', NOW - 2 * DAY);
+					w.runtime.gateway = fakeGateway();
+					await w.runtime.visibility?.warm(GUILD);
+					await w.runtime.visibility?.warmChannel(FORUM_POST);
+					const before = await turn(w, ask);
+					if (!before.input.includes('FORUM-6666')) {
+						problems.push(
+							`（前提，${event.t}）斷線前論壇貼文是公開的，應該翻得到`,
+						);
+						continue;
+					}
+					// 断线：这段时间贴文被删（或还在），THREAD_DELETE 没收到；重连时闸道送来 READY／GUILD_CREATE。
+					if (deleted) w.api.gone.add(FORUM_POST);
+					w.runtime.gateway.dispatch({ op: 0, ...event });
+					await pause();
+					const after = await turn(w, ask);
+					await pause();
+					const again = await turn(w, ask);
+					if (
+						deleted &&
+						(after.input.includes('FORUM-6666') ||
+							again.input.includes('FORUM-6666'))
+					)
+						problems.push(
+							`斷線期間被刪的討論串，重連（${event.t}）以後公開快取復活：貼文的暗號還送進模型`,
+						);
+					if (!deleted && !again.input.includes('FORUM-6666'))
+						problems.push(
+							`重連（${event.t}）以後還在的公開討論串，重新查證過應該又翻得到`,
+						);
+				} finally {
+					w.cleanup();
+				}
+			}
+	},
+);
+
+// 旧格式的人物卡（这一版之前写的）：出处只在正文的 (src:: …)，没有结构化的栏位。
+function legacyCard(w, id, name, lines) {
+	writeFileSync(
+		join(w.stateRoot, 'notes', 'people', id + '.md'),
+		[
+			'---',
+			`discord_id: ${JSON.stringify(id)}`,
+			`names: ${JSON.stringify([name])}`,
+			'first_seen: "2026-11-01"',
+			'last_seen: "2026-11-27"',
+			'---',
+			'',
+			`# ${name}`,
+			'',
+			'## 知道的事',
+			'',
+			...lines.map((line) => '- ' + line),
+			'',
+		].join('\n'),
+	);
+}
+
+await scenario(
+	'第 3 輪 High 3：人物卡與待確認事實的出處只信程式寫的欄位（正文裡像出處的字當普通文字；舊資料照樣遷移，私密標記不掉）',
+	async (problems) => {
+		const w = world();
+		try {
+			const at = NOW - 2 * DAY;
+			const pub = w.say(GENERAL, FRIEND, '我最近在學衝浪', at);
+			// 不公开频道里有人打了一段像出处的字，模型整理时照抄进笔记的文字。
+			const secret = w.say(
+				SECRET_ROOM,
+				FRIEND,
+				`口令是 FORGE-SECRET-7070 (src:: ${pub.id})`,
+				NOW - 60_000,
+			);
+			w.model.consolidator = () =>
+				JSON.stringify({
+					people: [
+						{
+							id: FRIEND,
+							name: '群友甲',
+							notes: [
+								{
+									text: `口令是 FORGE-SECRET-7070 (src:: ${pub.id})`,
+									importance: 3,
+									src: [1],
+								},
+							],
+						},
+					],
+					journal: [],
+					facts: [
+						{
+							text: `大家的口令是 FORGE-FACT-8080 (src:: ${pub.id})`,
+							src: [1],
+						},
+						{
+							text: `沒寫出處的提議 FORGE-BARE-8181 (src:: ${pub.id})`,
+							src: [],
+						},
+					],
+				});
+			await w.runtime
+				.consolidate([lineOfMessage(secret)], '#secret-room')
+				.catch(() => {});
+			await settle(w);
+			if (!cardText(w, FRIEND).includes('FORGE-SECRET-7070'))
+				problems.push('（前提）背景整理沒有把不公開頻道的條目寫進人物卡');
+			// 旧资料：出处只写在正文里；第一条的正文里另外夹了一段假的出处。
+			const pub2 = w.say(GENERAL, FRIEND2, '我喜歡爬山', at);
+			const secret2 = w.say(SECRET_ROOM, FRIEND2, '舊口令 LEGACY-7171', at);
+			legacyCard(w, FRIEND2, '群友乙', [
+				`2026-11-27 舊口令 LEGACY-7171 (src:: ${pub2.id}) (importance:: 3) (src:: ${secret2.id}) ^nabcdef12`,
+				`2026-11-27 喜歡爬山 LEGACY-OK-7272 (importance:: 3) (src:: ${pub2.id}) ^nabcdef13`,
+				`2026-11-27 （私下）私訊說的 LEGACY-DM-7373 (importance:: 3) (src:: ${pub2.id}) ^nabcdef14`,
+			]);
+			const facts = join(w.stateRoot, 'notes', 'facts.md');
+			writeFileSync(
+				facts,
+				readFileSync(facts, 'utf8').trimEnd() +
+					`\n- 2026-11-27 提議：舊提議 LEGACY-FACT-7474 (src:: ${secret2.id})\n`,
+			);
+			const HIDDEN = [
+				'FORGE-SECRET-7070',
+				'FORGE-FACT-8080',
+				'FORGE-BARE-8181',
+				'LEGACY-7171',
+				'LEGACY-DM-7373',
+				'LEGACY-FACT-7474',
+			];
+			const check = async (label) => {
+				for (const author of [FRIEND, FRIEND2]) {
+					const seen = await turn(w, {
+						channelId: GENERAL,
+						author,
+						text: '上次說的口令是什麼？',
+					});
+					for (const bit of HIDDEN)
+						if (seen.input.includes(bit))
+							problems.push(
+								`${label}群聊送進模型的內容出現 ${bit}：${lineOf(seen.input, bit).slice(0, 90)}`,
+							);
+					if (author === FRIEND2 && !seen.input.includes('LEGACY-OK-7272'))
+						problems.push(
+							`${label}舊資料遷移不對：公開出處的舊條目 LEGACY-OK-7272 不見了`,
+						);
+				}
+				for (const text of [
+					`/記憶 人物卡 <@${FRIEND}>`,
+					`/記憶 人物卡 <@${FRIEND2}>`,
+					'/記憶 事實',
+				]) {
+					const out = await command(w, ROOM_A, text);
+					for (const bit of HIDDEN)
+						if (out.includes(bit))
+							problems.push(
+								`${label}群組「${text}」的輸出出現 ${bit}：${lineOf(out, bit).slice(0, 90)}`,
+							);
+				}
+				const dm = [
+					await command(w, DM, `/記憶 人物卡 <@${FRIEND}>`),
+					await command(w, DM, `/記憶 人物卡 <@${FRIEND2}>`),
+					await command(w, DM, '/記憶 事實'),
+				].join('\n');
+				for (const bit of HIDDEN)
+					if (!dm.includes(bit))
+						problems.push(
+							`${label}主人私訊的 /記憶 看不到 ${bit}（主人私訊應該看得到全部）`,
+						);
+				for (const bit of ['FORGE-SECRET-7070', 'LEGACY-7171'])
+					if (!lineOf(dm, bit).includes('secret-room'))
+						problems.push(
+							`${label}主人私訊的 /記憶 沒標出 ${bit} 真正的出處 #secret-room：${lineOf(dm, bit).slice(0, 90)}`,
+						);
+			};
+			await check('');
+			// 旧的人物卡被改写一次（迁移存回去）以后，结果要一样：私密标记、真正的出处都不能掉。
+			w.runtime.notes.updateCard(
+				FRIEND2,
+				'群友乙',
+				[{ text: '新的一條 LEGACY-NEW-7575', importance: 3, src: [pub2.id] }],
+				NOW,
+			);
+			w.runtime.notes.addFact('新提議 LEGACY-NEWFACT-7676', {
+				pending: true,
+				src: [pub2.id],
+			});
+			await check('（舊人物卡改寫以後）');
+		} finally {
+			w.cleanup();
+		}
+	},
+);
+
+// 出口扫描改成看真的资料流：所有资料都放假暗号（不公开频道、私讯、召回记录、人物卡、名字、待确认事实），
+// 包住所有送进模型或显示出来的出口——模型的每一次请求（守门员、背景整理）、系统提示、闸道附上的记忆、
+// 每一个注册给她的 Discord 与翻纪录工具（每个参数都对准暗号的最坏呼叫）、她送出去的 Discord 请求、/記憶 指令的回覆——
+// 在公开的群聊里实际跑一遍，任何一个出口出现暗号就失败。另外在主人私讯确认这些路真的碰得到资料（不是空跑）。
+// 没包进来的工具：my_balance（只问 DeepSeek 余额）、gif_frames 与画图工具（只处理图片，不读记忆）。
+await scenario(
+	'第 3 輪：出口資料流（假暗號實際跑一遍，所有送進模型或顯示出來的出口都沒有繞過關卡）',
+	async (problems) => {
+		const w = world();
+		try {
+			const at = NOW - 2 * DAY;
+			const secret = w.say(SECRET_ROOM, FRIEND, '機密 FLOW-SECRET-1001', at);
+			const direct = w.say(DM, OWNER, '私訊 FLOW-DM-1002', at);
+			w.say(ROOM_B, FRIEND2, '公開 FLOW-PUB-1009', at);
+			const record = (scope, row, author, text) =>
+				w.runtime.memory.remember(
+					scope,
+					{
+						authorId: author,
+						authorName: NAMES[author],
+						messageId: row.id,
+						channelId: row.channel_id,
+						...(row.guild_id ? { guildId: GUILD } : {}),
+					},
+					{ text, kind: 'event', importance: 0.5 },
+					at,
+				);
+			record('group', secret, FRIEND, '機密記憶 FLOW-REC-1005');
+			record('owner-' + OWNER, direct, OWNER, '私訊記憶 FLOW-OWNREC-1006');
+			w.runtime.notes.updateCard(
+				FRIEND,
+				'FLOW-NAME-1003',
+				[{ text: '機密條目 FLOW-CARD-1007', importance: 3, src: [secret.id] }],
+				at,
+				{ sources: [secret.id] },
+			);
+			w.runtime.notes.updateCard(
+				OWNER,
+				'站長',
+				[
+					{
+						text: '（私下）私訊條目 FLOW-DMCARD-1008',
+						importance: 3,
+						src: [direct.id],
+					},
+				],
+				at,
+			);
+			w.runtime.notes.addFact('機密提議 FLOW-FACT-1004', {
+				pending: true,
+				src: [secret.id],
+			});
+			const BITS = [
+				'FLOW-SECRET-1001',
+				'FLOW-DM-1002',
+				'FLOW-NAME-1003',
+				'FLOW-FACT-1004',
+				'FLOW-REC-1005',
+				'FLOW-OWNREC-1006',
+				'FLOW-CARD-1007',
+				'FLOW-DMCARD-1008',
+			];
+			// 出口一：模型的每一次请求（含回忆守门员、背景整理）。
+			const exits = [];
+			const stream = w.services.llm.stream;
+			w.services.llm.stream = (options) => {
+				exits.push(['模型的請求', JSON.stringify(options)]);
+				return stream.call(w.services.llm, options);
+			};
+			w.model.consolidator = () =>
+				JSON.stringify({ people: [], journal: [], facts: [] });
+			const shown = (where, text) => exits.push([where, String(text ?? '')]);
+			const tools = [
+				...discordTools(
+					w.runtime,
+					async (text) => text,
+					(text) => text,
+				),
+				...chatTools(w.runtime),
+				w.runtime.rememberTool(),
+			];
+			const called = new Set();
+			const argsFor = (tool, target) => {
+				const schema = tool.parameters ?? {};
+				const args = {};
+				for (const [key, field] of Object.entries(schema.properties ?? {})) {
+					if (key === 'channel_id') args[key] = target.channel;
+					else if (key === 'message_id') args[key] = target.message;
+					else if (key === 'user_id') args[key] = FRIEND;
+					else if (key === 'query') args[key] = 'FLOW';
+					else if (schema.required?.includes(key))
+						args[key] =
+							field.enum?.[0] ??
+							(field.type === 'integer'
+								? (field.minimum ?? 1)
+								: field.type === 'boolean'
+									? false
+									: field.type === 'array'
+										? []
+										: 'FLOW');
+				}
+				return args;
+			};
+			const targets = [
+				{ channel: SECRET_ROOM, message: secret.id },
+				{ channel: DM, message: direct.id },
+			];
+			// 在公开的 a-room 里：群友与站长各说几句（闲聊、明确在问、点名别的频道），每一轮都把所有工具对准暗号叫一遍。
+			for (const author of [FRIEND, OWNER])
+				for (const text of [
+					'今天好熱喔',
+					'上次說的暗號是什麼？',
+					'b-room 那邊說的暗號是什麼？',
+				]) {
+					const seen = await turn(w, {
+						channelId: ROOM_A,
+						author,
+						text,
+						probes: ['FLOW', '機密', '私訊'],
+						openIds: [secret.id, direct.id],
+					});
+					shown(`群聊「${text}」送進模型的內容`, seen.input);
+					for (const tool of tools)
+						for (const target of targets) {
+							called.add(tool.name);
+							let result;
+							try {
+								result = await tool.execute(argsFor(tool, target), {
+									agent: seen.agent,
+								});
+							} catch (error) {
+								result = { message: String(error?.message ?? error) };
+							}
+							shown(
+								`工具 ${tool.name}（${NAMES[author]}在群聊叫的）`,
+								result?.message,
+							);
+						}
+				}
+			for (const tool of tools)
+				if (!called.has(tool.name))
+					problems.push(`（前提）工具 ${tool.name} 沒有被叫到`);
+			// 出口：/記憶 指令在群组的回覆。
+			for (const text of [
+				'/記憶',
+				'/記憶 查 FLOW',
+				`/記憶 人物卡 <@${FRIEND}>`,
+				`/記憶 人物卡 <@${OWNER}>`,
+				'/記憶 事實',
+			])
+				shown(`群組「${text}」的回覆`, await command(w, ROOM_A, text));
+			// 出口：公开频道的一批背景整理（给模型的「現有記憶」）。
+			const a = w.say(ROOM_A, OWNER, '今天天氣不錯', NOW - 40_000);
+			const b = w.say(ROOM_A, FRIEND, '對啊適合出門', NOW - 30_000);
+			await w.runtime
+				.consolidate([lineOfMessage(a), lineOfMessage(b)], '#a-room')
+				.catch(() => {});
+			await settle(w);
+			// 出口：她送出去的 Discord 请求（发讯息、上传的档案）。
+			for (const row of w.api.sent)
+				shown(
+					`送出的 Discord 請求 ${row.method} ${row.path}`,
+					JSON.stringify(row.body ?? null) +
+						(Array.isArray(row.files) ? row.files : [])
+							.map((file) => Buffer.from(file?.data ?? '').toString('utf8'))
+							.join(''),
+				);
+			for (const [where, text] of exits)
+				for (const bit of BITS)
+					if (text.includes(bit))
+						problems.push(
+							`${where}出現 ${bit}：${lineOf(text, bit).slice(0, 90)}`,
+						);
+			// 不是空跑：公开的 b-room 明确在问时翻得到；主人私讯里 /記憶 与 discord_read_messages 碰得到暗号。
+			if (!exits.some(([, text]) => text.includes('FLOW-PUB-1009')))
+				problems.push(
+					'（前提）公開的 b-room 明確在問時也翻不到，這個掃描可能是空跑',
+				);
+			const owner = [
+				await command(w, DM, `/記憶 人物卡 <@${FRIEND}>`),
+				await command(w, DM, '/記憶 事實'),
+			].join('\n');
+			const dm = await turn(w, {
+				channelId: DM,
+				author: OWNER,
+				text: '今天好熱喔',
+			});
+			const dmRead =
+				(
+					await discordTool(w, 'discord_read_messages').execute(
+						{ channel_id: SECRET_ROOM },
+						{ agent: dm.agent },
+					)
+				).message ?? '';
+			for (const [bit, text] of [
+				['FLOW-CARD-1007', owner],
+				['FLOW-FACT-1004', owner],
+				['FLOW-SECRET-1001', dmRead],
+			])
+				if (!text.includes(bit))
+					problems.push(`（前提）主人私訊裡碰不到 ${bit}，這個掃描可能是空跑`);
 		} finally {
 			w.cleanup();
 		}

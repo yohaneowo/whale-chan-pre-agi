@@ -21,6 +21,8 @@
 //     但帐本里有明确删除纪录的不行。编辑过的讯息 id「原讯息:editN」一律换回原讯息 id。
 //   - 召回记录、人物卡的一条、待确认的事实：它的每一个出处都要过（在帐本里、不是她自己说的、写下之后没被改过、
 //     这里看得到、在这一轮的时间范围内），有一个不行就整条不给；没有出处的不给。私讯的召回记录只回到同一位拥有者的私讯。
+//     人物卡的一条、事实与提议的出处只信程式写的结构化栏位（notes.noteEntry：frontmatter 的 note_sources／note_private），
+//     正文里看起来像「(src:: …)」的字只是普通文字（第 3 轮审查）；item 要带那张卡（或 facts.md）的 meta。
 //   - 名字：记着在哪几则讯息看到的（name_sources），至少一则这里看得到才显示；没记出处的旧名字不显示。
 //   - 站长确认过的长期事实（facts.md 的「事實」）：主人亲手确认、说好每次聊天都带，算明确公开，放行。
 import { inWindow } from './recall-rules.mjs';
@@ -108,7 +110,7 @@ export class PrivacyGate {
 				case 'record':
 					return this.record(item.record, view);
 				case 'note':
-					return this.note(item.line, view);
+					return this.note(item, view);
 				case 'name':
 					return this.sources(unique(item.sources), view, {
 						any: true,
@@ -130,7 +132,7 @@ export class PrivacyGate {
 				: item.type === 'record'
 					? recordSources(item.record)
 					: item.type === 'note'
-						? unique(this.notes?.noteSources(item.line))
+						? unique(this.notes?.noteEntry(item.line, item.meta).sources)
 						: unique(item.sources);
 		const row = ids.map((id) => view.rows.get(id)).find(Boolean);
 		return row ? this.label(row, view) : '';
@@ -188,12 +190,18 @@ export class PrivacyGate {
 		return this.sources(ids, view, { written: Date.parse(record.at) });
 	}
 
-	// 人物卡的一条、待确认的事实（「2026-11-28 文字 (src:: 1, 2) ^n…」）。「（私下）」的只在私讯。
-	note(line, view) {
+	// 人物卡的一条、待确认的事实（{ line, meta }：line 是「2026-11-28 文字 (importance:: 3) (src:: 1, 2) ^n…」，
+	// meta 是那张卡或 facts.md 的 frontmatter）。出处与私下标记只信 noteEntry（程式写的结构化栏位）；私下的只在私讯。
+	note(item, view) {
+		const line = item?.line;
 		if (!this.notes || typeof line !== 'string') return null;
-		if (this.notes.noteText(line).startsWith(PRIVATE_NOTE) && !view.where.dm)
+		const entry = this.notes.noteEntry(line, item.meta);
+		if (
+			(entry.private || entry.text.startsWith(PRIVATE_NOTE)) &&
+			!view.where.dm
+		)
 			return null;
-		const ids = unique(this.notes.noteSources(line));
+		const ids = unique(entry.sources);
 		if (!ids.length) return null;
 		const day = /^(\d{4}-\d{2}-\d{2}) /u.exec(line)?.[1];
 		const written = day ? Date.parse(day + 'T23:59:59+08:00') : NaN;

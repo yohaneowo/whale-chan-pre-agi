@@ -2,7 +2,12 @@
 // 真的 release 副本由 memory-rules-repro.mjs 与 test_port_memory_rules.py（DSH_RELEASE_COPY）扫描。
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { scanGateway, scanRuntime, scanTools } from './privacy-exits.mjs';
+import {
+	scanDiscordTools,
+	scanGateway,
+	scanRuntime,
+	scanTools,
+} from './privacy-exits.mjs';
 
 const registry = {
 	cardsText: ['exit', '人物卡'],
@@ -72,4 +77,48 @@ test('出口扫描：翻纪录的工具每次读帐本都要带关卡的 filter�
 	assert.deepEqual(scanGateway(scopes), [
 		'gateway-scopes.mjs 的 historyMemories（闸道附上的记忆）没有经过关卡',
 	]);
+});
+
+test('出口扫描（第 3 轮）：Discord 工具拿到讯息原文就要交给关卡；runtime 的 discordReadable 要呼叫关卡', () => {
+	const runtime = `export class SocialRuntime {
+	async discordReadable(agent, channelId, messages) {
+		return messages.filter((message) => this.privacy.pass({ type: 'message' }, view) !== null);
+	}
+}
+`;
+	const tools = (run) => `const DEFINITIONS = [
+	{
+		name: 'discord_read_messages',
+		run: async (rest, { channel_id }, { screen }) => {
+			const messages = await rest.request('GET', \`/channels/\${channel_id}/messages?limit=20\`);
+			${run}
+		},
+	},
+	{
+		name: 'discord_server_info',
+		run: async (rest) => rest.request('GET', '/guilds/1'),
+	},
+];
+					screen: async (channelId, messages) =>
+						typeof runtime.discordReadable === 'function'
+							? runtime.discordReadable(exec.agent, channelId, messages)
+							: [],
+`;
+	assert.deepEqual(
+		scanDiscordTools(
+			tools('return await screen(channel_id, messages);'),
+			runtime,
+		),
+		[],
+	);
+	assert.deepEqual(scanDiscordTools(tools('return messages;'), runtime), [
+		'discord-tools.mjs 的 discord_read_messages 拿到讯息原文，但没有交给关卡（screen）',
+	]);
+	assert.match(
+		scanDiscordTools(
+			tools('return await screen(channel_id, messages);'),
+			runtime.replace('this.privacy.pass(', 'keep('),
+		).join('\n'),
+		/discordReadable（discord_read_messages 读到的原文）没有经过关卡/u,
+	);
 });

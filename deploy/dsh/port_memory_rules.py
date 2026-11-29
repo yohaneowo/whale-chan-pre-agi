@@ -262,7 +262,7 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 	cardsText(people, recall, shown) {
 		const view = this.exitView(recall, 'recall');
 		return this.notes.context(people, {
-			admit: (line) => this.privacy.pass({ type: 'note', line }, view),
+			admit: (line, card) => this.privacy.pass({ type: 'note', line, meta: card.meta }, view),
 			names: (name, card) =>
 				this.privacy.pass({ type: 'name', name, sources: card.meta.name_sources?.[name] }, view) !== null,
 			facts: (line) => this.privacy.pass({ type: 'fact', line, confirmed: true }, view) !== null,
@@ -281,6 +281,46 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 			}),
 			{ purpose: 'scope', ownerCommand: !message.guild_id },
 		);
+	}
+
+	// discord_read_messages 读到的原文也是出口（第 3 轮审查）：一则一则过统一的隐私关卡。看的人是这一轮在哪里说话，
+	// scope 用途：同一个地方可以；这里的人都看得到的频道（公开，含别的服务器的，标出来源）可以；不公开的频道、私讯不行。
+	// 主人本人在私讯里看得到全部（主人的决定，跟 /記憶 一样是关卡的例外 ownerCommand）。核对不了这一轮是谁在哪里叫的：
+	// 什么都不给——只有没绑定 Discord 的本机私人会话（主人在主机上自己开的，不显示在 Discord）照旧。
+	// 回传 [{ message, from }]（from 是来源标签，同一个地方是空字串）。
+	async discordReadable(agent, channelId, messages) {
+		if (!Array.isArray(messages)) return [];
+		const source = this.sourceForTurn(agent);
+		if (!source) {
+			const local = !this.isGroup(agent) && !String(this.scopeFor(agent)).startsWith('owner-');
+			return local ? messages.map((message) => ({ message, from: '' })) : [];
+		}
+		const id = String(channelId ?? '');
+		// 频道可见性先载入（讨论串另外问 Discord）；还不知道是哪个服务器的频道当成私讯，一律只回同一个私讯。
+		try {
+			await this.visibility.warmChannel(id);
+		} catch {
+			/* 问不到：当成不公开。 */
+		}
+		const guildId = this.visibility.guildOf(id) ?? null;
+		const view = this.privacy.view(this.whereOf(source), { purpose: 'scope', ownerCommand: !source.guildId });
+		return messages.flatMap((message) => {
+			const from = this.privacy.pass(
+				{
+					type: 'message',
+					row: {
+						id: message?.id,
+						channel_id: id,
+						guild_id: guildId,
+						scope: guildId ? 'group' : 'dm',
+						t: message?.timestamp,
+					},
+					proof: 'discord',
+				},
+				view,
+			);
+			return from === null ? [] : [{ message, from }];
+		});
 	}
 
 	// 想起的东西带进提示时附的话：找到了怎么用；明确在问却什么都没找到，就说没找到、不要编。
@@ -713,7 +753,7 @@ NEW_CONSOLIDATE = r'''	// 背景整理：把一段对话交给模型挑出值得
 		const cards = this.notes.context(
 			[...speakers].map(([id, name]) => ({ id, name })),
 			{
-				admit: (line) => this.privacy.pass({ type: 'note', line }, view),
+				admit: (line, card) => this.privacy.pass({ type: 'note', line, meta: card.meta }, view),
 				names: (name, card) =>
 					this.privacy.pass({ type: 'name', name, sources: card.meta.name_sources?.[name] }, view) !== null,
 				facts: (line) => this.privacy.pass({ type: 'fact', line, confirmed: true }, view) !== null,
@@ -874,7 +914,7 @@ NEW_CONSOLIDATE = r'''	// 背景整理：把一段对话交给模型挑出值得
 							.filter((id) => /^\d{5,25}$/.test(id) && !gone.has(id)),
 					),
 				];
-				const added = this.notes.updateCard(person.id, name, notes, now, { sources: nameSources });
+				const added = this.notes.updateCard(person.id, name, notes, now, { sources: nameSources, private: personal });
 				const noteOf = (text) =>
 					notes.find((note) => String(note.text).replace(/\s+/g, ' ').trim() === text);
 				for (const text of added)
@@ -1003,7 +1043,7 @@ OLD_CONTROL_PERSON = r"""			const card = id ? this.notes.card(id) : undefined;
 NEW_CONTROL_PERSON = r"""			const card = id ? this.notes.card(id) : undefined;
 			const view = this.commandView(message);
 			const lines = (card?.notes ?? []).flatMap((line) => {
-				const from = this.privacy.pass({ type: 'note', line }, view);
+				const from = this.privacy.pass({ type: 'note', line, meta: card.meta }, view);
 				return from === null ? [] : ['- ' + line + (from ? `（${from}）` : '')];
 			});
 			const names = (card?.meta.names ?? []).filter(
@@ -1023,13 +1063,16 @@ NEW_CONTROL_PERSON = r"""			const card = id ? this.notes.card(id) : undefined;
 """
 OLD_CONTROL_FACTS = r"""			const { facts, pending } = this.notes.facts();
 			await reply("""
-NEW_CONTROL_FACTS = r"""			const { facts: confirmed, pending: proposed } = this.notes.facts();
+NEW_CONTROL_FACTS = r"""			const { facts: confirmed, pending: proposed, meta: factsMeta } = this.notes.facts();
 			// 站长确认过的事实照样列；待确认的提议是从聊天整理来的，一条一条过关卡。
 			const view = this.commandView(message);
 			const facts = confirmed.filter(
 				(line) => this.privacy.pass({ type: 'fact', line, confirmed: true }, view) !== null,
 			);
-			const pending = proposed.filter((line) => this.privacy.pass({ type: 'note', line }, view) !== null);
+			const pending = proposed.flatMap((line) => {
+				const from = this.privacy.pass({ type: 'note', line, meta: factsMeta }, view);
+				return from === null ? [] : [line + (from ? `（${from}）` : '')];
+			});
 			await reply("""
 OLD_CONTROL_LIST = r"""		const query = command.replace(/^(?:查|查询|查詢)\s*/, '');
 		// 私讯里查得到两边的记忆；在群里只查群聊的，免得把私下的事列在群里。
@@ -1139,7 +1182,7 @@ OLD_NOTES_CONTEXT = r"""	context(people) {
 		const { facts } = this.facts();
 """
 NEW_NOTES_CONTEXT = r"""	// 每一条带不带都由呼叫端决定（统一的隐私关卡）：
-	//   admit(line)：人物卡这一条（回传来源标签，同一个地方是空字串；null 就不带）；
+	//   admit(line, card)：人物卡这一条（回传来源标签，同一个地方是空字串；null 就不带）；出处在 card.meta（noteEntry）；
 	//   names(name, card)：这个名字能不能显示（name_sources 记着在哪几则讯息看到的）；
 	//   facts(line)：这条长期事实能不能带。没给就照旧全带（维护工具用）。
 	// 标题用看得到的最新名字，都看不到就用呼叫端给的、他在这里用的名字（people 的 name），再没有就用 id。
@@ -1148,13 +1191,22 @@ NEW_NOTES_CONTEXT = r"""	// 每一条带不带都由呼叫端决定（统一的�
 		const lines = (card) =>
 			admit
 				? card.notes.flatMap((line) => {
-						const from = admit(line);
+						const from = admit(line, card);
 						return from === null || from === undefined
 							? []
-							: ['- ' + this.cite(line) + (from ? `（在 ${from} 聽到的）` : '')];
+							: ['- ' + this.cite(line, card.meta) + (from ? `（在 ${from} 聽到的）` : '')];
 					})
-				: card.notes.map((line) => '- ' + this.cite(line));
-		const facts = this.facts().facts.filter((line) => !fact || fact(line));
+				: card.notes.map((line) => '- ' + this.cite(line, card.meta));
+		const { facts: confirmed, meta: factsMeta } = this.facts();
+		const facts = confirmed.filter((line) => !fact || fact(line));
+"""
+OLD_NOTES_FACTS_CITE = r"""					facts
+						.slice(0, 30)
+						.map((line) => '- ' + this.cite(line))
+"""
+NEW_NOTES_FACTS_CITE = r"""					facts
+						.slice(0, 30)
+						.map((line) => '- ' + this.cite(line, factsMeta))
 """
 OLD_NOTES_CARDS = r"""		const cards = people
 			.filter(({ id }) => ID.test(String(id)))
@@ -1196,8 +1248,10 @@ OLD_NOTES_UPDATE = r"""	updateCard(id, name, notes, now) {
 			Boolean,
 		);
 """
-NEW_NOTES_UPDATE = r"""	// sources：这个名字是在哪几则讯息看到的（原文帐本的讯息 id）。
-	updateCard(id, name, notes, now, { sources: seenIn = [] } = {}) {
+NEW_NOTES_UPDATE = r"""	// sources：这个名字是在哪几则讯息看到的（原文帐本的讯息 id）。private：这批是私讯整理的（每一条都标私下）。
+	// 每一条的出处与私下标记存在 frontmatter（note_sources：{ 编号: [讯息 id] }、note_private：[编号]），编号是这一条结尾的 ^n…；
+	// 正文里看起来像出处的字只是普通文字（第 3 轮审查）。旧的条目没有这两个栏位：照程式当时写的固定结尾迁移（noteEntry）。
+	updateCard(id, name, notes, now, { sources: seenIn = [], private: personal = false } = {}) {
 		const { meta, notes: existing } = this.card(id);
 		const day = this.day(now);
 		const named = clean(name, 40);
@@ -1208,6 +1262,27 @@ NEW_NOTES_UPDATE = r"""	// sources：这个名字是在哪几则讯息看到的�
 		const fresh = (Array.isArray(seenIn) ? seenIn : []).map(String).filter((value) => ID.test(value));
 		if (named && fresh.length)
 			nameSources[named] = [...new Set([...(nameSources[named] ?? []), ...fresh])].slice(-8);
+		const noteSources = {};
+		const notePrivate = new Set();
+		for (const line of existing) {
+			const entry = this.noteEntry(line, meta);
+			if (!entry.block) continue;
+			noteSources[entry.block] = entry.sources;
+			if (entry.private) notePrivate.add(entry.block);
+		}
+"""
+OLD_NOTES_ADDED = r"""			added.push(
+				`${day} ${text} (importance:: ${importance})${sources(note.src)} ^n${randomUUID().slice(0, 8)}`,
+			);
+"""
+NEW_NOTES_ADDED = r"""			// 出处照程式拿到的讯息 id 记进 frontmatter；正文后面那段 (src:: …) 只是给人看的（Obsidian），不拿来核对。
+			const ids = [...new Set((Array.isArray(note.src) ? note.src : []).map(String).filter((value) => ID.test(value)))];
+			const block = 'n' + randomUUID().slice(0, 8);
+			noteSources[block] = ids;
+			if (personal || text.startsWith('（私下）')) notePrivate.add(block);
+			added.push(
+				`${day} ${text} (importance:: ${importance})${sources(ids)} ^${block}`,
+			);
 """
 OLD_NOTES_HEADER = r"""			`names: ${JSON.stringify(names)}`,
 """
@@ -1215,6 +1290,133 @@ NEW_NOTES_HEADER = r"""			`names: ${JSON.stringify(names)}`,
 			...(Object.keys(nameSources).length
 				? [`name_sources: ${JSON.stringify(nameSources)}`]
 				: []),
+			...(Object.keys(noteSources).length
+				? [`note_sources: ${JSON.stringify(noteSources)}`]
+				: []),
+			...(notePrivate.size ? [`note_private: ${JSON.stringify([...notePrivate])}`] : []),
+"""
+# 出处只信程式写的结构化栏位（第 3 轮审查）：正文里看起来像「(src:: …)」的字只是普通文字。
+OLD_NOTES_TEXT = r"""	// 「2026-10-28 文字 (importance:: 3) (src:: 123, 456) ^nabc」只取文字。
+	noteText(line) {
+		return line
+			.replace(/^\d{4}-\d{2}-\d{2} /, '')
+			.replace(/ \(importance:: \d\)/, '')
+			.replace(/ \(src:: [\d, ]+\)/, '')
+			.replace(/ \^[nj][0-9a-f]+$/, '')
+			.trim();
+	}
+
+	// 这一条是从哪几则讯息整理来的（原文帐本的讯息 id）。
+	noteSources(line) {
+		return /\(src:: ([\d, ]+)\)/.exec(line)?.[1].split(/,\s*/) ?? [];
+	}
+
+	// 带进聊天的样子：文字加第一个出处，她可以用 chat_open 打开原话。
+	cite(line) {
+		const [first] = this.noteSources(line);
+		return this.noteText(line) + (first ? `〔原文 ${first}〕` : '');
+	}
+"""
+NEW_NOTES_TEXT = r"""	// 「2026-10-28 文字 (importance:: 3) (src:: 123, 456) ^nabc」只取文字：只拿掉程式写在最后面的那段
+	// （正文经过 clean() 不会有 ^，结尾的编号只可能是程式写的）；正文里看起来像栏位的字照样留着，是普通文字。
+	noteText(line) {
+		const value = String(line ?? '').replace(/^\d{4}-\d{2}-\d{2} /, '');
+		const tail = / \(importance:: \d\)(?: \(src:: [\d, ]+\))? \^n[0-9a-f]+$| ?(?: \(src:: [\d, ]+\))? \^[fj][0-9a-f]+$/;
+		// 第 3 轮以前的事实与提议没有编号：最后面那段 (src:: …) 当成程式写的拿掉（只影响显示，不拿来核对）。
+		return (tail.test(value) ? value.replace(tail, '') : value.replace(/ \(src:: [\d, ]+\)$/, '')).trim();
+	}
+
+	// 一条笔记（人物卡、事实、提议）的出处与私下标记，统一的隐私关卡只用这个：
+	//   出处只信程式写进结构化栏位的——人物卡 frontmatter 的 note_sources／note_private、facts.md frontmatter 的
+	//   note_sources（键是这一条结尾的编号 ^n…／^f…）。正文里看起来像出处的字一律当普通文字。
+	//   旧资料（第 3 轮以前写的，没有结构化栏位）：人物卡的一条照程式当时写的固定结尾认
+	//   「(importance:: n) (src:: …) ^n…」（正文不会有 ^，这段只可能是程式写的）；事实与提议当时没有编号，
+	//   分不出最后面的 (src:: …) 是程式写的还是正文里的，一律当成没有出处（只有主人私讯的 /記憶 看得到）。
+	//   私下：结构化栏位有标，或文字开头是「（私下）」（旧资料的标记），两个都认，不会弄丢。
+	noteEntry(line, meta) {
+		const value = String(line ?? '');
+		const text = this.noteText(value);
+		const block = / \^([nf][0-9a-f]+)$/.exec(value)?.[1];
+		const stored = block ? meta?.note_sources?.[block] : undefined;
+		const ids = Array.isArray(stored)
+			? stored
+			: block?.startsWith('n')
+				? (/ \(importance:: \d\)(?: \(src:: ([\d, ]+)\))? \^n[0-9a-f]+$/.exec(value)?.[1] ?? '').split(/,\s*/)
+				: [];
+		const marked = Array.isArray(meta?.note_private) && Boolean(block) && meta.note_private.includes(block);
+		return {
+			text,
+			block,
+			sources: [...new Set(ids.map(String).filter((id) => ID.test(id)))],
+			private: marked || text.startsWith('（私下）'),
+		};
+	}
+
+	// 这一条是从哪几则讯息整理来的（原文帐本的讯息 id）：照 noteEntry（只信结构化栏位）。
+	noteSources(line, meta) {
+		return this.noteEntry(line, meta).sources;
+	}
+
+	// 带进聊天的样子：文字加第一个出处，她可以用 chat_open 打开原话。
+	cite(line, meta) {
+		const [first] = this.noteSources(line, meta);
+		return this.noteText(line) + (first ? `〔原文 ${first}〕` : '');
+	}
+"""
+OLD_NOTES_FACTS = r"""		return { facts: section('事實'), pending: section('待確認') };
+	}
+
+	addFact(text, { pending = false, now = Date.now(), src = [] } = {}) {
+		const fact = clean(text, 200);
+		if (!fact || SECRET.test(fact)) return false;
+		const { facts, pending: waiting } = this.facts();
+		if ([...facts, ...waiting].some((line) => line.includes(fact)))
+			return false;
+		const next = pending
+			? {
+					facts,
+					pending: [
+						...waiting,
+						`${this.day(now)} 提議：${fact}${sources(src)}`,
+					],
+				}
+			: { facts: [...facts, fact + sources(src)], pending: waiting };
+		this.write(
+			this.factsPath,
+			'# 長期事實\n\n每次聊天都會帶上「事實」這一節；站長可以直接改這個檔。\n\n## 事實\n\n' +
+"""
+NEW_NOTES_FACTS = r"""		// frontmatter：每一条事实与提议的出处（note_sources，键是这一条结尾的编号 ^f…）。
+		const meta = {};
+		for (const line of /^---\n([\s\S]*?)\n---\n/.exec(content)?.[1].split('\n') ?? []) {
+			const at = line.indexOf(': ');
+			if (at > 0)
+				try {
+					meta[line.slice(0, at)] = JSON.parse(line.slice(at + 2));
+				} catch {
+					/* 手动改坏的栏位就略过。 */
+				}
+		}
+		return { facts: section('事實'), pending: section('待確認'), meta };
+	}
+
+	// 每一条事实与提议结尾有编号（^f…），出处存在 facts.md 的 frontmatter（note_sources）；正文后面那段 (src:: …) 只给人看。
+	addFact(text, { pending = false, now = Date.now(), src = [] } = {}) {
+		const fact = clean(text, 200);
+		if (!fact || SECRET.test(fact)) return false;
+		const { facts, pending: waiting, meta } = this.facts();
+		if ([...facts, ...waiting].some((line) => line.includes(fact)))
+			return false;
+		const ids = [...new Set((Array.isArray(src) ? src : []).map(String).filter((value) => ID.test(value)))];
+		const block = 'f' + randomUUID().slice(0, 8);
+		const noteSources = { ...(meta.note_sources ?? {}), [block]: ids };
+		const line = (pending ? `${this.day(now)} 提議：` : '') + fact + sources(ids) + ' ^' + block;
+		const next = pending
+			? { facts, pending: [...waiting, line] }
+			: { facts: [...facts, line], pending: waiting };
+		this.write(
+			this.factsPath,
+			`---\nnote_sources: ${JSON.stringify(noteSources)}\n---\n\n` +
+				'# 長期事實\n\n每次聊天都會帶上「事實」這一節；站長可以直接改這個檔。\n\n## 事實\n\n' +
 """
 # 日记重试不重复：key（批次编号）＋第几条做成固定的编号，已经写进那天日记的不再写。
 OLD_NOTES_JOURNAL = r"""	addJournal(entries, place, now) {
@@ -1385,6 +1587,70 @@ NEW_TOOLS_OPEN = r'''			async ({ message_id, before = 5, after = 5 }, from, filt
 OLD_TOOLS_RENDER = ("${places.get(row.channel_id)} ${row.author}${row.edited ? '（改過）' : ''}：",
                     "${places.get(row.channel_id)}${row.from && row.from.includes('伺服器') ? `（${row.from}）` : ''} ${row.author}${row.author_id ? `（id:${row.author_id}）` : ''}${row.edited ? '（改過）' : ''}：")
 
+# ---- dsh-social-runtime/discord-tools.mjs：discord_read_messages 读到的原文也过统一的隐私关卡（第 3 轮审查）----
+OLD_DISCORD_READ = r"""	{
+		name: 'discord_read_messages',
+		description: '读某个频道最近的讯息（最多 50 则，新的在后面）。',
+		parameters: object(
+			{ channel_id: id, limit: { type: 'integer', minimum: 1, maximum: 50 } },
+			['channel_id'],
+		),
+		run: async (rest, { channel_id, limit = 20 }) =>
+			(
+				await rest.request(
+					'GET',
+					`/channels/${channel_id}/messages?limit=${limit}`,
+				)
+			)
+				.reverse()
+				.map((message) => ({
+					id: message.id,
+					author: message.author?.global_name || message.author?.username,
+					author_id: message.author?.id,
+					content: String(message.content ?? '').slice(0, 500),
+					time: message.timestamp,
+				})),
+	},
+"""
+NEW_DISCORD_READ = r"""	{
+		name: 'discord_read_messages',
+		description:
+			'读某个频道最近的讯息（最多 50 则，新的在后面）。在群里只读得到这里的人都看得到的频道；不公开的频道、私讯读不到。',
+		parameters: object(
+			{ channel_id: id, limit: { type: 'integer', minimum: 1, maximum: 50 } },
+			['channel_id'],
+		),
+		// 读到的原文是出口：每一则都过统一的隐私关卡（screen → runtime.discordReadable），过不了的不给。
+		run: async (rest, { channel_id, limit = 20 }, { screen }) => {
+			const messages = await rest.request(
+				'GET',
+				`/channels/${channel_id}/messages?limit=${limit}`,
+			);
+			const readable = await screen(channel_id, messages);
+			if (Array.isArray(messages) && messages.length && !readable.length)
+				throw new Error(
+					'这个频道不是这里的人都看得到的（或是私讯），在这里不能读。',
+				);
+			return readable.reverse().map(({ message, from }) => ({
+				id: message.id,
+				author: message.author?.global_name || message.author?.username,
+				author_id: message.author?.id,
+				content: String(message.content ?? '').slice(0, 500),
+				time: message.timestamp,
+				...(from ? { from } : {}),
+			}));
+		},
+	},
+"""
+DISCORD_SCREEN = ("\t\t\t\t\timageForOjousama: (image) =>\n\t\t\t\t\t\tgifs.imageForOjousama(image, source?.channelId),\n\t\t\t\t});\n",
+                  "\t\t\t\t\timageForOjousama: (image) =>\n\t\t\t\t\t\tgifs.imageForOjousama(image, source?.channelId),\n"
+                  "\t\t\t\t\t// 读到的讯息过统一的隐私关卡（runtime.discordReadable）；runtime 没有这一关就什么都不给。\n"
+                  "\t\t\t\t\tscreen: async (channelId, messages) =>\n"
+                  "\t\t\t\t\t\ttypeof runtime.discordReadable === 'function'\n"
+                  "\t\t\t\t\t\t\t? runtime.discordReadable(exec.agent, channelId, messages)\n"
+                  "\t\t\t\t\t\t\t: [],\n"
+                  "\t\t\t\t});\n")
+
 # ---- dsh-plugin-discord/lib/gateway-scopes.mjs：闸道附上的「本频道可核对的记忆」也照同一套规则 ----
 OLD_SCOPES_MEMORIES = r'''		try {
 			const rows=runtime.memory.active(scope).filter(row=>row.channelId===target.channelId &&
@@ -1501,8 +1767,10 @@ def port_memory(content):
 def port_notes(content):
     if "context(people, { admit" in content:
         raise ValueError("这份 release 的 notes.mjs 已经移植过。")
-    for anchor, replacement in (NOTES_CRYPTO, (OLD_NOTES_CONTEXT, NEW_NOTES_CONTEXT), (OLD_NOTES_CARDS, NEW_NOTES_CARDS),
-                                (OLD_NOTES_UPDATE, NEW_NOTES_UPDATE), (OLD_NOTES_HEADER, NEW_NOTES_HEADER),
+    for anchor, replacement in (NOTES_CRYPTO, (OLD_NOTES_CONTEXT, NEW_NOTES_CONTEXT), (OLD_NOTES_FACTS_CITE, NEW_NOTES_FACTS_CITE),
+                                (OLD_NOTES_CARDS, NEW_NOTES_CARDS), (OLD_NOTES_UPDATE, NEW_NOTES_UPDATE),
+                                (OLD_NOTES_ADDED, NEW_NOTES_ADDED), (OLD_NOTES_HEADER, NEW_NOTES_HEADER),
+                                (OLD_NOTES_TEXT, NEW_NOTES_TEXT), (OLD_NOTES_FACTS, NEW_NOTES_FACTS),
                                 (OLD_NOTES_JOURNAL, NEW_NOTES_JOURNAL)):
         content = once(content, anchor, replacement)
     return content
@@ -1523,6 +1791,12 @@ def port_tools(content):
                                 (OLD_TOOLS_OPEN, NEW_TOOLS_OPEN), OLD_TOOLS_RENDER):
         content = once(content, anchor, replacement)
     return content
+
+
+def port_discord_tools(content):
+    if "runtime.discordReadable" in content:
+        raise ValueError("这份 release 的 discord-tools.mjs 已经移植过。")
+    return once(once(content, OLD_DISCORD_READ, NEW_DISCORD_READ), *DISCORD_SCREEN)
 
 
 def port_scopes(content):
@@ -1554,7 +1828,8 @@ def port_fish(content):
 # 移植后的档案（相对 release 副本根目录）；新增的两个来自仓库。
 PATCHED = ("dsh-social-runtime/index.mjs", "dsh-social-runtime/memory.mjs", "dsh-social-runtime/notes.mjs",
            "dsh-social-runtime/archive.mjs", "dsh-social-runtime/chat-tools.mjs", "dsh-plugin-discord/lib/gateway-scopes.mjs",
-           "dsh-plugin-discord/lib/natural-participation.mjs", "dsh-fish-memory/lib/index.js", "dsh-plugin-discord/lib/index.js")
+           "dsh-plugin-discord/lib/natural-participation.mjs", "dsh-fish-memory/lib/index.js", "dsh-plugin-discord/lib/index.js",
+           "dsh-social-runtime/discord-tools.mjs")
 ADDED = ("dsh-social-runtime/recall-rules.mjs", "dsh-social-runtime/notes-batches.mjs", "dsh-social-runtime/privacy-gate.mjs")
 
 
@@ -1567,7 +1842,8 @@ def main(argv=None, replace=None):
     args = parser.parse_args(argv)
     read = lambda name: (args.release / name).read_text(encoding="utf-8").replace("\r\n", "\n")
     source = lambda name: (args.repo / name).read_bytes() if args.worktree else git(args.repo, "show", f"{args.rev}:{name}")
-    ports = (port_runtime, port_memory, port_notes, port_archive, port_tools, port_scopes, port_participation, port_fish, port_plugin)
+    ports = (port_runtime, port_memory, port_notes, port_archive, port_tools, port_scopes, port_participation, port_fish, port_plugin,
+             port_discord_tools)
     files = [(args.release / name, port(read(name)).encode("utf-8")) for name, port in zip(PATCHED, ports)]
     files += [(args.release / name, source("deploy/social/" + name.split("/")[-1])) for name in ADDED]
     write_all(files, **({"replace": replace} if replace else {}))

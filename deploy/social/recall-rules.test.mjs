@@ -345,12 +345,34 @@ test('统一的隐私关卡：召回记录与人物卡的每一个出处都要�
 			bot: true,
 		},
 	];
+	// 跟 release 的 NotesStore.noteEntry 同一个约定：出处与私下标记只看结构化栏位（meta.note_sources／note_private，
+	// 键是结尾的编号），正文里像出处的字是普通文字。真的 noteEntry（含旧资料迁移）在 memory-rules-repro.mjs 用 release 测。
 	const notes = {
-		noteText: (line) =>
-			line.replace(/^\d{4}-\d{2}-\d{2} /, '').replace(/ \(src:: [\d, ]+\)/, ''),
-		noteSources: (line) =>
-			/\(src:: ([\d, ]+)\)/.exec(line)?.[1].split(/,\s*/) ?? [],
+		noteEntry: (line, meta) => {
+			const block = / \^([nf][0-9a-f]+)$/.exec(line)?.[1];
+			const text = line
+				.replace(/^\d{4}-\d{2}-\d{2} /, '')
+				.replace(/ \^[nf][0-9a-f]+$/, '');
+			return {
+				text,
+				block,
+				sources: (block && meta?.note_sources?.[block]) || [],
+				private:
+					Boolean(block && meta?.note_private?.includes(block)) ||
+					text.startsWith('（私下）'),
+			};
+		},
 	};
+	const meta = {
+		note_sources: {
+			n1: ['1000001'],
+			n2: ['1000001', '1000002'],
+			n3: [],
+			n4: ['1000002'],
+		},
+		note_private: ['n5'],
+	};
+	meta.note_sources.n5 = ['1000001'];
 	const gate = new PrivacyGate({ visibility, ledger: () => rows, notes });
 	const view = gate.view(
 		{ guildId: 'G', channelId: '11111', dm: false },
@@ -407,32 +429,36 @@ test('统一的隐私关卡：召回记录与人物卡的每一个出处都要�
 		'',
 		'編輯事件用原訊息 id',
 	);
+	const note = (line) => ({ type: 'note', line, meta });
+	assert.equal(gate.pass(note('2026-11-27 喜歡貓 ^n1'), view), '');
+	assert.equal(gate.pass(note('2026-11-27 喜歡貓 ^n2'), view), null);
+	assert.equal(
+		gate.pass(note('2026-11-27 喜歡貓 ^n3'), view),
+		null,
+		'沒有出處',
+	);
+	assert.equal(
+		gate.pass(note('2026-11-27 喜歡貓 (src:: 1000001) ^n4'), view),
+		null,
+		'正文裡的 (src:: …) 是普通文字：真正的出處在不公開頻道',
+	);
 	assert.equal(
 		gate.pass(
 			{ type: 'note', line: '2026-11-27 喜歡貓 (src:: 1000001)' },
 			view,
 		),
-		'',
+		null,
+		'沒有結構化出處的（正文裡寫了出處也一樣）不放行',
 	);
 	assert.equal(
-		gate.pass(
-			{ type: 'note', line: '2026-11-27 喜歡貓 (src:: 1000001, 1000002)' },
-			view,
-		),
+		gate.pass(note('2026-11-27 （私下）喜歡貓 ^n1'), view),
 		null,
+		'私下的不到群裡（文字開頭的舊標記）',
 	);
 	assert.equal(
-		gate.pass({ type: 'note', line: '2026-11-27 喜歡貓' }, view),
+		gate.pass(note('2026-11-27 喜歡貓 ^n5'), view),
 		null,
-		'沒有出處',
-	);
-	assert.equal(
-		gate.pass(
-			{ type: 'note', line: '2026-11-27 （私下）喜歡貓 (src:: 1000001)' },
-			view,
-		),
-		null,
-		'私下的不到群裡',
+		'私下的不到群裡（結構化欄位的標記）',
 	);
 	assert.equal(
 		gate.pass({ type: 'name', name: '阿肥', sources: ['1000002'] }, view),
@@ -459,7 +485,7 @@ test('统一的隐私关卡：召回记录与人物卡的每一个出处都要�
 	);
 	assert.equal(
 		gate.pass(
-			{ type: 'note', line: '2026-11-27 喜歡貓 (src:: 1000001)' },
+			note('2026-11-27 喜歡貓 ^n1'),
 			gate.view(undefined, { purpose: 'scope' }),
 		),
 		null,
@@ -737,6 +763,112 @@ test('频道可见性（第 2 轮）：闸道重连就作废；缺覆写栏位�
 	assert.equal(visibility.isPublic('44444'), false, '刪掉的討論串');
 	await visibility.warmChannel('44444');
 	assert.equal(visibility.isPublic('44444'), false, '刪掉的討論串不再問');
+});
+
+test('频道可见性（第 3 轮）：断线期间漏收 THREAD_DELETE，重连（READY／RESUMED／GUILD_CREATE）后讨论串要重新问到才算公开；问不到（404）就当删掉', async () => {
+	const VIEW = 1n << 10n;
+	const HISTORY = 1n << 16n;
+	const gone = new Set();
+	const asked = [];
+	const visibility = new ChannelVisibility(async (path) => {
+		asked.push(path);
+		if (path === '/guilds/90000')
+			return {
+				id: '90000',
+				roles: [{ id: '90000', permissions: String(VIEW | HISTORY) }],
+			};
+		if (path === '/guilds/90000/channels')
+			return [{ id: '11111', name: 'a-room', permission_overwrites: [] }];
+		const id = /^\/channels\/(\d+)$/.exec(path)?.[1];
+		// 两种写法都要认得：带 Discord 错误码的，与只有 HTTP 404 的。
+		if (id && gone.has(id))
+			throw new Error(
+				id === '44444'
+					? 'discord REST 404 Not Found'
+					: 'discord REST 404 {"code": 10003}',
+			);
+		if (id === '44444' || id === '55555')
+			return {
+				id,
+				guild_id: '90000',
+				type: 11,
+				parent_id: '11111',
+				name: 'thread-' + id,
+			};
+		throw new Error('500');
+	});
+	const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+	for (const event of [
+		{ t: 'READY', d: { guilds: [{ id: '90000' }] } },
+		{ t: 'RESUMED', d: {} },
+		{ t: 'GUILD_CREATE', d: { id: '90000' } },
+	]) {
+		gone.clear();
+		visibility.removed.clear();
+		await visibility.warm('90000');
+		await visibility.warmChannel('44444');
+		await visibility.warmChannel('55555');
+		assert.equal(
+			visibility.isPublic('44444'),
+			true,
+			`（前提，${event.t}）断线前是公开的讨论串`,
+		);
+		// 断线期间 44444 被删，THREAD_DELETE 没收到；55555 还在。
+		gone.add('44444');
+		asked.length = 0;
+		visibility.observe(event);
+		assert.equal(
+			visibility.isPublic('44444'),
+			false,
+			`${event.t} 以后还没重新问到，不算公开`,
+		);
+		assert.equal(
+			visibility.isPublic('55555'),
+			false,
+			`${event.t} 以后还在的也要先重新问到`,
+		);
+		await visibility.warm('90000');
+		await settle();
+		assert.equal(
+			visibility.isPublic('44444'),
+			false,
+			`${event.t}：服务器重新载入以后，删掉的讨论串不能复活`,
+		);
+		assert.ok(
+			asked.includes('/channels/44444'),
+			`${event.t} 以后在背景重新问讨论串`,
+		);
+		assert.equal(
+			visibility.isPublic('55555'),
+			true,
+			`${event.t}：重新问到还在的讨论串，又算公开`,
+		);
+		await visibility.warmChannel('44444');
+		assert.equal(
+			visibility.isPublic('44444'),
+			false,
+			`${event.t}：问不到（404）就记成删掉`,
+		);
+		assert.ok(visibility.removed.has('44444'));
+	}
+	// 问的时候 API 出错（不是 404）：不记成删掉，但也不算公开，下次再问。
+	visibility.removed.clear();
+	gone.clear();
+	await visibility.warmChannel('44444');
+	const working = visibility.fetch;
+	visibility.fetch = async (path) => {
+		if (path === '/channels/44444') throw new Error('500');
+		return working(path);
+	};
+	visibility.observe({ t: 'READY', d: { guilds: [{ id: '90000' }] } });
+	await visibility.warm('90000');
+	await settle();
+	await visibility.warmChannel('44444');
+	assert.equal(visibility.isPublic('44444'), false);
+	assert.equal(visibility.removed.has('44444'), false);
+	visibility.fetch = working;
+	await visibility.warmChannel('44444');
+	assert.equal(visibility.isPublic('44444'), true);
 });
 
 test('行为规则写着 keeper 的几条，用她的口吻', () => {

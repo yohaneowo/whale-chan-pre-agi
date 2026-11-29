@@ -1,4 +1,4 @@
-// 测例：9 类、36 题。全部合成资料（名字、id、对话都是编的，没有任何真实群友的东西）。
+// 测例：9 类、37 题。全部合成资料（名字、id、对话都是编的，没有任何真实群友的东西）。
 // 每题：world（帐本／记忆／人物卡／事实）+ auto（一轮自动注入的上下文）和／或 tool（她自己翻原文的脚本化呼叫）
 // + check（回传 [说明, 是否通过, 细节?] 的清单）。题目与门槛先定好，不因为结果调整。
 // difficulty：lexical＝提问和来源有相同的字词；paraphrase＝换了说法；cross-script＝繁简不同；
@@ -355,6 +355,47 @@ export const CASES = [
 				tokens: after.tokens,
 				ms: after.ms,
 				checks: [['备份含原文帐本', snapshot.ledger, ''], ['写坏之后确实召回了错的那条（前提成立）', bad.memories.some((m) => m.text.includes('打電動')), ''], ['还原后错的那条消失', !after.memories.some((m) => m.text.includes('打電動')), after.memories.map((m) => m.text).join(' | ')], ['还原后召回结果和写坏之前一样', sameIds(before, after), '']],
+			};
+		},
+	},
+	{
+		// c9-5 保留原题（前提「写坏的那条一定会被召回」在新规则下不成立：写坏的那条跟正确的那条出处相同，被当成重复）。
+		// 这一题另外保证写坏的那条一定先被选中：它有自己的出处（阿乙另一则在本频道、还在的话），讲的是另一件事
+		// （幸运数字），不跟正确的那条（打羽球）抢位置——问幸运数字时它是唯一对得上的一条。还原后两个问题的召回
+		// 都要跟写坏之前一模一样，错的那条消失。（第 3 轮审查，主人要求另外加一题）
+		id: 'c9-6', cat: 9, difficulty: 'structure', title: '回滚（写坏的那条保证先被选中）：用真正的备份还原后，错的那条消失、召回和写坏之前一样',
+		custom: async (api) => {
+			const world = await api.buildWorld({ ...base, filler: filler(),
+				ledger: [{ id: 'm1', user: 'B', ch: 'c1', ago: '6d', text: '我每週三晚上都會去打羽球' }, { id: 'm2', user: 'B', ch: 'c1', ago: '5d', text: '昨天晚上又熬夜了' }],
+				memories: [{ n: 'r1', user: 'B', msg: 'm1', ch: 'c1', ago: '6d', text: '阿乙每週三晚上固定去打羽球' }] });
+			const asks = [
+				{ view: 'group', user: 'A', ch: 'c1', text: '阿乙每週三晚上都去做什麼', noLedger: true },
+				{ view: 'group', user: 'A', ch: 'c1', text: '阿乙的幸運數字是多少', noLedger: true },
+			];
+			const texts = (run) => run.memories.map((m) => m.text);
+			const recall = () => asks.map((turn) => api.composeAuto(world, 'group', turn));
+			// 召回会写回「想起过」（刷新鲜活度）：先问一次让状态稳定，再备份、再问一次当参照。
+			recall();
+			const snapshot = await api.backupWorld(world);
+			const before = recall();
+			// 写坏：一条出处是 m2 的错误记录（m2 根本没讲幸运数字），重要度最高。
+			world.runtime.memory.append('group', { id: '00000000-0000-4000-8000-0000000000fe', type: 'memory', at: new Date(NOW_HOUR).toISOString(), authorId: users.B.id, authorName: '阿乙', messageId: world.idOf('m2'), kind: 'event', importance: 1, tags: [] }, '阿乙的幸運數字是七');
+			const bad = recall();
+			await api.restoreWorld(world, snapshot.path);
+			const after = recall();
+			world.cleanup();
+			const same = asks.every((_, index) => JSON.stringify(texts(before[index])) === JSON.stringify(texts(after[index])));
+			return {
+				surfaced: { before: before.flatMap((run) => run.all), bad: bad.flatMap((run) => run.all), after: after.flatMap((run) => run.all) },
+				tokens: after[1].tokens,
+				ms: after[1].ms,
+				checks: [
+					['备份含原文帐本', snapshot.ledger, ''],
+					['写坏之前问周三召回得到打羽球、没有幸运数字（参照成立）', texts(before[0]).some((text) => text.includes('打羽球')) && !before.some((run) => texts(run).some((text) => text.includes('幸運數字'))), before.map((run) => texts(run).join(' | ')).join(' / ')],
+					['写坏之后问幸运数字，错的那条排在召回的第一条（前提成立）', texts(bad[1])[0]?.includes('幸運數字是七') === true, texts(bad[1]).join(' | ')],
+					['还原后错的那条消失', !after.some((run) => texts(run).some((text) => text.includes('幸運數字是七'))), after.map((run) => texts(run).join(' | ')).join(' / ')],
+					['还原后两个问题的召回都和写坏之前一样', same, `${before.map((run) => texts(run).join(' | ')).join(' / ')} → ${after.map((run) => texts(run).join(' | ')).join(' / ')}`],
+				],
 			};
 		},
 	},

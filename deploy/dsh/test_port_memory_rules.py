@@ -31,8 +31,11 @@ def fake_release(root):
     contents = {
         "dsh-social-runtime/index.mjs": fake_runtime(),
         "dsh-social-runtime/memory.mjs": JOIN.join([port.MEMORY_SIGNATURE[0], port.MEMORY_CATEGORY[0], port.MEMORY_SOURCES[0]]),
-        "dsh-social-runtime/notes.mjs": JOIN.join([port.NOTES_CRYPTO[0], port.OLD_NOTES_CONTEXT, port.OLD_NOTES_CARDS,
-                                                   port.OLD_NOTES_UPDATE, port.OLD_NOTES_HEADER, port.OLD_NOTES_JOURNAL]),
+        "dsh-social-runtime/notes.mjs": JOIN.join([port.NOTES_CRYPTO[0], port.OLD_NOTES_CONTEXT, port.OLD_NOTES_FACTS_CITE,
+                                                   port.OLD_NOTES_CARDS, port.OLD_NOTES_UPDATE, port.OLD_NOTES_ADDED,
+                                                   port.OLD_NOTES_HEADER, port.OLD_NOTES_TEXT, port.OLD_NOTES_FACTS,
+                                                   port.OLD_NOTES_JOURNAL]),
+        "dsh-social-runtime/discord-tools.mjs": JOIN.join([port.OLD_DISCORD_READ, port.DISCORD_SCREEN[0]]),
         "dsh-social-runtime/archive.mjs": JOIN.join([port.ARCHIVE_RELATED_OPT[0], port.ARCHIVE_RELATED_ROWS[0],
                                                      port.ARCHIVE_SEARCH_OPT[0], port.ARCHIVE_SEARCH_ROWS[0],
                                                      port.ARCHIVE_AROUND[0]]),
@@ -79,8 +82,32 @@ class PortTests(unittest.TestCase):
         self.assertIn("if (!failure.gaveUp) this.scheduleNotes();", ported)
         self.assertIn("return this.noteTasks.get(batch.id) ?? this.queueNoteBatch(batch.id);", ported)
         self.assertNotIn("this.cachedFetch(path)", ported.split("this.visibility = new ChannelVisibility")[1][:200])
+        # 第 3 轮审查：discord_read_messages 读到的原文过关卡；人物卡与提议的出处连同 meta（结构化栏位）交给关卡。
+        self.assertIn("async discordReadable(agent, channelId, messages) {", ported)
+        self.assertIn("admit: (line, card) => this.privacy.pass({ type: 'note', line, meta: card.meta }, view),", ported)
+        self.assertIn("this.privacy.pass({ type: 'note', line, meta: factsMeta }, view)", ported)
+        self.assertNotIn("{ type: 'note', line }", ported)
         with self.assertRaises(ValueError):
             port.port_runtime(ported)
+
+    def test_notes_trust_only_structured_sources(self):
+        text = JOIN.join([port.NOTES_CRYPTO[0], port.OLD_NOTES_CONTEXT, port.OLD_NOTES_FACTS_CITE, port.OLD_NOTES_CARDS,
+                          port.OLD_NOTES_UPDATE, port.OLD_NOTES_ADDED, port.OLD_NOTES_HEADER, port.OLD_NOTES_TEXT,
+                          port.OLD_NOTES_FACTS, port.OLD_NOTES_JOURNAL])
+        ported = port.port_notes(text)
+        self.assertIn("noteEntry(line, meta) {", ported)
+        self.assertIn("note_sources: ${JSON.stringify(noteSources)}", ported)
+        self.assertNotIn(r"/\(src:: ([\d, ]+)\)/.exec(line)", ported)
+        with self.assertRaises(ValueError):
+            port.port_notes(ported)
+
+    def test_discord_read_messages_goes_through_the_gate(self):
+        text = JOIN.join([port.OLD_DISCORD_READ, port.DISCORD_SCREEN[0]])
+        ported = port.port_discord_tools(text)
+        self.assertIn("const readable = await screen(channel_id, messages);", ported)
+        self.assertIn("runtime.discordReadable(exec.agent, channelId, messages)", ported)
+        with self.assertRaises(ValueError):
+            port.port_discord_tools(ported)
 
     def test_runtime_refuses_release_without_studio_fix(self):
         with self.assertRaises(ValueError):
@@ -96,7 +123,8 @@ class PortTests(unittest.TestCase):
                          (port.port_scopes, JOIN.join([port.OLD_SCOPES_MEMORIES, port.OLD_SCOPES_ELIGIBLE_CALL[0],
                                                        port.OLD_SCOPES_ELIGIBLE])),
                          (port.port_plugin, port.PLUGIN_ELIGIBLE[0]),
-                         (port.port_participation, port.NP_WARN[0])):
+                         (port.port_participation, port.NP_WARN[0]),
+                         (port.port_discord_tools, JOIN.join([port.OLD_DISCORD_READ, port.DISCORD_SCREEN[0]]))):
             with self.assertRaises(ValueError):
                 fn(fn(text))
 
