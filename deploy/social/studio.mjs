@@ -423,7 +423,7 @@ export class Studio {
 			// 画室判断不该画（例如真人恶搞）：照实说不画，不说「卡住了」。
 			outcome = 'declined';
 			text = STUDIO_TEXT.declined;
-		} else if ((image = this.bestSoFar(job))) {
+		} else if (!result?.declined && (image = this.bestSoFar(job))) {
 			// 期限到（或没画完就停了），但已经画出一个版本：先把目前最好的版本交出去（#86 第 5 条）。
 			outcome = timedOut ? 'timeout-partial' : 'partial';
 			text = STUDIO_TEXT.partial;
