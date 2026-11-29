@@ -519,17 +519,30 @@ case "$name" in
   build) mkdir -p "$ROOT/releases/$2" ;;
   freeze) ln -sfn "releases/$3" "$2/current" ;;
   systemctl) if [ "$1" = is-active ]; then
-               case "$*" in *dsh.service*) [ "${DSH_ACTIVE:-1}" = 1 ] || exit 3 ;; esac
+               case "$*" in *dsh.service*)
+                 # DSH_FLAP_ON_ACTIVE=N：第 N 次单独问 dsh.service 是不是在跑之前，dsh 刚好又重启了一次
+                 # （新的那次也是 active，但还没就绪；之前读到的启动识别已经过时）。
+                 actives=$(( $(cat "$FAKE/actives" 2>/dev/null || echo 0) + 1 )); echo $actives > "$FAKE/actives"
+                 if [ -n "${DSH_FLAP_ON_ACTIVE:-}" ] && [ "$actives" = "$DSH_FLAP_ON_ACTIVE" ]; then
+                   echo $(( $(cat "$FAKE/inv" 2>/dev/null || echo 0) + 1 )) > "$FAKE/inv"; touch "$FAKE/flapped"
+                 fi
+                 [ "${DSH_ACTIVE:-1}" = 1 ] || exit 3 ;; esac
              fi
              # 每次重启 dsh.service 换一个启动识别（InvocationID）。
              if [ "$*" = "restart dsh.service" ]; then echo $(( $(cat "$FAKE/inv" 2>/dev/null || echo 0) + 1 )) > "$FAKE/inv"; fi
              # DSH_FLAP_AT=N：第 N 次读启动识别之前 dsh 刚好又重启了一次（上一次读到的已经过时）。
-             if [ "$*" = "show -p InvocationID --value dsh.service" ]; then
+             case "$*" in "show -p InvocationID --value dsh.service"|"show -p InvocationID -p ActiveState dsh.service")
                reads=$(( $(cat "$FAKE/reads" 2>/dev/null || echo 0) + 1 )); echo $reads > "$FAKE/reads"
                if [ -n "${DSH_FLAP_AT:-}" ] && [ "$reads" = "$DSH_FLAP_AT" ]; then
                  echo $(( $(cat "$FAKE/inv" 2>/dev/null || echo 0) + 1 )) > "$FAKE/inv"; touch "$FAKE/flapped"
-               fi
+               fi ;; esac
+             if [ "$*" = "show -p InvocationID --value dsh.service" ]; then
                echo "inv$(cat "$FAKE/inv" 2>/dev/null || echo 0)"
+             fi
+             # 同一次查询一起回启动识别与状态（systemctl show 的顺序不一定照 -p 的顺序）。
+             if [ "$*" = "show -p InvocationID -p ActiveState dsh.service" ]; then
+               [ "${DSH_ACTIVE:-1}" = 1 ] && echo "ActiveState=active" || echo "ActiveState=failed"
+               echo "InvocationID=inv$(cat "$FAKE/inv" 2>/dev/null || echo 0)"
              fi ;;
   journalctl) case "${DSH_LOCKED:-1}" in
                 # 读到启动识别以后又重启：旧的那次印过「上锁就绪」，新的这次还没印（还在起来）。
@@ -684,6 +697,21 @@ class Round1Deploy(unittest.TestCase):
         # 第 2 轮审查：check 读到启动识别以后 dsh 又重启了：不能算就绪。
         out = self.deploy("check", DSH_LOCKED="flap", DSH_FLAP_AT="2", GUARD_LOG=os.devnull)
         self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_switch_reads_start_and_active_together(self):
+        # 第 3 轮审查：启动识别与 active 分两次读，中间刚好重启（新的那次 active、还没就绪），会拿上一次的就绪放行。
+        # 要在同一次查询里一起核对：放行的话，放行以前不能发生过重启。
+        (self.root / "releases/new").mkdir()
+        out = self.deploy("switch", DSH_LOCKED="flap", DSH_FLAP_ON_ACTIVE="2")
+        flapped = (self.fake / "flapped").exists()
+        self.assertFalse(out.returncode == 0 and flapped, "重启以后新的那次还没就绪，却放行了：" + out.stdout)
+        self.assertIn("show -p InvocationID -p ActiveState dsh.service", self.log())
+
+    def test_check_reads_start_and_active_together(self):
+        out = self.deploy("check", DSH_LOCKED="flap", DSH_FLAP_ON_ACTIVE="2", GUARD_LOG=os.devnull)
+        flapped = (self.fake / "flapped").exists()
+        self.assertFalse(out.returncode == 0 and flapped, "检查途中重启了，却算就绪：" + out.stdout)
+        self.assertIn("show -p InvocationID -p ActiveState dsh.service", self.log())
 
     def test_check_only_trusts_this_start(self):
         out = self.deploy("check", DSH_LOCKED="stale", GUARD_LOG=os.devnull)

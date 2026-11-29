@@ -506,7 +506,8 @@ check(
 		else {
 			if (repeats('所以結論是：這個月超支 200 元', ['算好了，檔案在這 拿去']))
 				problems.push('有新内容的结论被当成重复');
-			if (!repeats('算好了 檔案在這拿去', ['算好了，檔案在這 拿去']))
+			// 第 3 轮审查：句子中间的标点算数，只差空白与句尾标点才算一模一样。
+			if (!repeats('算好了，檔案在這拿去！', ['算好了，檔案在這 拿去']))
 				problems.push('一模一样的那句没被当成重复');
 		}
 		// 工具结果要告诉她：这则就是她这轮的回覆（没有新的话就不用再回）。
@@ -552,9 +553,11 @@ check(
 // ---- 第 7 条：问大小姐（第 2 轮审查，主人 2026-11-29：只能在现在这个频道问、在这里收回答，不跨频道、不开讨论串） ----
 const SPACE = '1565277372129747048'; // 「大小姐的小天地」
 const ASK = '4000000000000000000';
-// 假 Discord：发问、读讯息；answers 是每个频道「她之后说的话」。postFails：发问发不出去。
+// 假 Discord：发问、读讯息；answers 是每个频道「她之后说的话」。postFails：发问发不出去（Discord 明确拒绝）。
+// 第 3 轮审查：她带着这次发问的编号回答才算，answers 里的「{code}」换成这次发问的编号（修前没有编号，换成空的）。
 function ojouRest({ answers = {}, postFails = false } = {}) {
 	const asked = [];
+	let code = '';
 	return {
 		asked,
 		request: async (method, route, _body, form) => {
@@ -562,17 +565,21 @@ function ojouRest({ answers = {}, postFails = false } = {}) {
 			if (method === 'GET' && route === '/users/@me') return { id: BOT };
 			if (method === 'DELETE') return {};
 			if (method === 'POST') {
-				if (postFails) throw new Error('discord REST 500 boom');
+				if (postFails)
+					throw new Error(`discord REST POST ${route} failed: 403 boom`);
 				const channel = /^\/channels\/(\d+)\/messages$/.exec(route)?.[1];
-				return {
-					id: ASK,
-					channel_id: channel,
-					content: JSON.parse(String(form?.get?.('payload_json') ?? '{}'))
-						.content,
-				};
+				const content = JSON.parse(
+					String(form?.get?.('payload_json') ?? '{}'),
+				).content;
+				code = /#Q[A-Z0-9]{5}/u.exec(String(content ?? ''))?.[0] ?? '';
+				return { id: ASK, channel_id: channel, content };
 			}
 			const read = /^\/channels\/(\d+)\/messages\?after=/.exec(route)?.[1];
-			if (method === 'GET' && read) return answers[read] ?? [];
+			if (method === 'GET' && read)
+				return (answers[read] ?? []).map((row) => ({
+					...row,
+					content: String(row.content).replace('{code}', code),
+				}));
 			return [];
 		},
 	};
@@ -650,7 +657,7 @@ check(
 			// 1. 不填 channel_id：在现在这个频道问，不去她的小天地、不开讨论串。
 			{
 				const rest = ojouRest({
-					answers: { [CHANNEL]: [her(1, CHANNEL, '那是一隻柴犬')] },
+					answers: { [CHANNEL]: [her(1, CHANNEL, '那是一隻柴犬 {code}')] },
 				});
 				const out = await ask(rest, {}, { asker: '1000000000000000021' });
 				if (!out.ok || !out.message.includes('柴犬'))
@@ -762,7 +769,9 @@ check(
 		const problems = [];
 		fakeClock();
 		const answered = () =>
-			ojouRest({ answers: { [CHANNEL]: [her(1, CHANNEL, '那是一隻柴犬')] } });
+			ojouRest({
+				answers: { [CHANNEL]: [her(1, CHANNEL, '那是一隻柴犬 {code}')] },
+			});
 		try {
 			// 1. 同时叫两次：第二次马上拒绝（上一个还在等），只发一则。
 			{

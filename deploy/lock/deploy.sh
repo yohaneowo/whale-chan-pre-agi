@@ -206,6 +206,14 @@ started_log() {
   $JOURNALCTL "_SYSTEMD_INVOCATION_ID=$1" -o cat --no-pager 2>/dev/null
 }
 invocation() { $SYSTEMCTL show -p InvocationID --value dsh.service 2>/dev/null; }
+# 第 3 轮审查：启动识别与「是不是在跑」要在同一次查询里一起读（分两次读，中间刚好重启，
+# 就会拿上一次的启动识别配新的这次的 active）。印出「<InvocationID> <ActiveState>」。
+dsh_state() {
+  $SYSTEMCTL show -p InvocationID -p ActiveState dsh.service 2>/dev/null |
+    awk -F= '$1=="InvocationID"{i=$2} $1=="ActiveState"{a=$2} END{print i" "a}'
+}
+# 现在跑着的正是这一次启动（启动识别是 $1、而且 active），同一次查询核对。
+running_as() { [ -n "$1" ] && [ "$(dsh_state)" = "$1 active" ]; }
 
 # 这次启动的日志里有没有「上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有」。
 ready() {
@@ -233,12 +241,12 @@ switch() {
   # 第 1 轮审查：只认这次重启的启动识别（跟重启前的不一样才算），不照时间查。
   # 第 2 轮审查：读到启动识别以后 dsh 可能马上又重启（新的那次还没就绪）：看到「上锁就绪」以后再读一次，
   # 还是同一个启动识别、而且还在跑，才算这一次就绪（不拿上一次的就绪替新的这次放行）。
-  local i ok=0 inv=
+  # 第 3 轮审查：启动识别与 active 每次都在同一次查询里一起核对（running_as）。
+  local i ok=0 inv= state=
   for (( i=0; i<WAIT_SECS; i+=3 )); do
-    inv=$(invocation)
+    state=$(dsh_state); inv=${state% *}
     if [ -n "$inv" ] && [ "$inv" != "$before" ]; then
-      if $SYSTEMCTL is-active -q dsh.service && ready "$inv" &&
-         [ "$(invocation)" = "$inv" ] && $SYSTEMCTL is-active -q dsh.service; then
+      if [ "$state" = "$inv active" ] && ready "$inv" && running_as "$inv"; then
         ok=1; break
       fi
       if started_log "$inv" | grep -a -q '\[tools-lock\] 上锁不完整'; then
@@ -274,7 +282,8 @@ check() {
   # #86 第 11 条：三道关键拦截都接上（日志有「上锁就绪」）才算通过。
   ready "$inv" || { echo "这一次启动的日志里没有「上锁就绪」：关键拦截没有全部接上"; exit 6; }
   # 第 2 轮审查：最后再核对一次现在的启动识别（中途又重启过，看到的就绪是上一次的）。
-  [ -n "$inv" ] && [ "$(invocation)" = "$inv" ] && $SYSTEMCTL is-active -q dsh.service ||
+  # 第 3 轮审查：启动识别与 active 在同一次查询里一起核对（running_as）。
+  running_as "$inv" ||
     { echo "检查途中 dsh 又重启了（启动识别变了）：这次的就绪还没确认，等一下再跑 check"; exit 6; }
   echo "上锁就绪"
 }

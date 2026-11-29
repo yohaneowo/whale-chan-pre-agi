@@ -242,9 +242,9 @@ test('#86 第 4 条：最后那段跟工具送过的一样才略过；有新内�
 		true,
 	);
 	assert.equal(
-		repeatsToolText('算好了 總共1234元 檔案在這拿去！', sent),
+		repeatsToolText('算好了：總共 1234 元，檔案在這拿去！', sent),
 		true,
-		'只差标点空白',
+		'只差空白、千分位与句尾的标点',
 	);
 	// 第 2 轮审查：只是送过的一部分不算（只有全文等价才略过）。
 	assert.equal(repeatsToolText('總共 1,234 元', sent), false, '是送过的一部分');
@@ -293,9 +293,9 @@ test('#86 第 4 条（第 2 轮审查）：只有确定全文等价才算重复�
 		'小数点不能忽略',
 	);
 	assert.equal(
-		repeatsToolText('算好了！總共１２３４元 😄', ['算好了，總共 1,234 元']),
+		repeatsToolText('算好了，總共１２３４元 😄', ['算好了，總共 1,234 元']),
 		true,
-		'只差空白、全形半形、千分位、标点与表情',
+		'只差空白、全形半形、千分位与表情',
 	);
 });
 
@@ -346,4 +346,48 @@ test('#86 第 8 条（第 2 轮审查）：列出来的频道上层分类没列�
 	const rows = channelRows();
 	listableChannels(rows, { guild: freshGuild, current: '12' });
 	assert.equal(rows.find((row) => row.id === '31').parent_id, '30');
+});
+
+// ---- 第 3 轮审查 ----
+test('#86 第 4 条（第 3 轮审查）：句子中间的标点、提及、英文字之间的空白都算数；只差句尾标点、表情、中文旁的空白才算重复', async () => {
+	const { repeatsToolText } = await import('./turn-guard.mjs');
+	assert.equal(
+		repeatsToolText('選 B、C', ['選 BC']),
+		false,
+		'「B、C」跟「BC」不一样',
+	);
+	assert.equal(
+		repeatsToolText('選 B C', ['選 BC']),
+		false,
+		'英文字之间的空白算数',
+	);
+	assert.equal(
+		repeatsToolText('叫 <@1000000000000000002> 來', [
+			'叫 <@1000000000000000005> 來',
+		]),
+		false,
+		'提及不同的人',
+	);
+	assert.equal(repeatsToolText('甲，乙', ['甲乙']), false, '中间的逗号算数');
+	assert.equal(
+		repeatsToolText('答案是 15%', ['答案是 15']),
+		false,
+		'百分比算数',
+	);
+	assert.equal(
+		repeatsToolText('好喔！🐳', ['好喔']),
+		true,
+		'只差句尾标点与表情',
+	);
+	assert.equal(
+		repeatsToolText('改到下午 3 點', ['改到下午3點']),
+		true,
+		'中文旁的空白',
+	);
+	assert.equal(
+		repeatsToolText('叫 <@1000000000000000002> 來', [
+			'叫<@1000000000000000002>來',
+		]),
+		true,
+	);
 });

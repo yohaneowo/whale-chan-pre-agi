@@ -232,8 +232,9 @@ export function socialSendOriginTool(tool, originOf) {
 // 没有来源、也没挂回复的送讯不归给任何一则。桥接自己的送讯不经过这里，另外凭 ticket 记帐。
 // onSent(channelId, messageId, sentId, content)：content 是 Discord 回的实际内容（群聊转繁体、遮机密以后的），
 // 桥接拿最后那段文字跟它比，真的重复才略过（#86 第 4 条，第 1 轮审查）。
+// 第 3 轮审查：一律先过「不准叫大小姐」的关卡（guardOjousamaRest；桥接已经包过的不再包）。
 export function trackSocialSends(rest, onSent) {
-	return new Proxy(rest, {
+	return new Proxy(guardOjousamaRest(rest), {
 		get(target, key, receiver) {
 			if (key !== 'request') return Reflect.get(target, key, receiver);
 			return async (method, path, body, form, ...rest) => {
@@ -740,29 +741,37 @@ export function foldSocialReply(events, promptSeq) {
 // 以前只要工具（discord_send_message、Krita、问大小姐）在这个频道回过这则，桥接就略过她最后那段文字；
 // 工具只是贴了附件、或去问大小姐的时候，她真正的结论就被吞掉了。现在只略过「工具已经说过的」。
 // 第 2 轮审查：以前去掉所有标点符号以后比「整段包含」或「九成的字两两一组都在」，「下午 3 點→5 點」
-// 「+100→-100」都被当成重复吞掉。现在只有确定全文等价才算：全形半形、大小写照 NFKC 统一，只忽略空白、
-// @ 与自订表情、千分位的逗号、跟数字不相邻的标点与表情符号；数字旁边的正负号、小数点、冒号、百分比等照留。
-// 剩下的要跟工具送过的某一则一模一样才算重复。没有字（只剩标点表情）也算重复。工具没送过字：不算重复。
-const NUMERIC_MARK =
-	/[+\-\u2212\u00b1.,:/%=<>\u00d7\u00f7^*~#$\u20ac\u00a3\u00a5]/u;
+// 「+100→-100」都被当成重复吞掉；改成只有全文等价才算。
+// 第 3 轮审查：第 2 轮还是把标点和 @ 全部拿掉再比，「B、C」跟「BC」、「叫 <@甲>」跟「叫 <@乙>」都被当成一样。
+// 现在只忽略不改意思的差别：全形半形与大小写（NFKC）、表情符号与自订表情、千分位的逗号、句尾的句号惊叹号
+// 之类、中文或标点旁边的空白；句子中间的标点（顿号、逗号、冒号……）、提及（<@…>）、两个英文字或数字之间的
+// 空白都照留。剩下的要跟工具送过的某一则一模一样才算重复。没有字（只剩标点表情）也算重复。工具没送过字：不算重复。
+const SPACED = /[\p{L}\p{N}]/u;
+const UNSPACED =
+	/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const keepsSpace = (before, after) =>
+	SPACED.test(before ?? '') &&
+	SPACED.test(after ?? '') &&
+	!UNSPACED.test(before) &&
+	!UNSPACED.test(after);
 const plainText = (text) => {
 	const chars = [
 		...String(text ?? '')
 			.normalize('NFKC')
 			.toLowerCase()
-			.replace(/<a?:\w+:\d+>|<[@#][!&]?\d+>/gu, '')
+			.replace(/<a?:\w+:\d+>/gu, '')
+			.replace(/[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Cf}︎️⃣]/gu, '')
 			.replace(/(?<=\d),(?=\d{3}(?!\d))/gu, '')
-			.replace(/[\p{Z}\s\p{Cf}\ufe0e\ufe0f]/gu, ''),
+			.replace(/[\p{Z}\s]+/gu, ' ')
+			.trim(),
 	];
 	return chars
 		.filter(
 			(char, index) =>
-				!/[\p{P}\p{S}]/u.test(char) ||
-				(NUMERIC_MARK.test(char) &&
-					(/\d/u.test(chars[index - 1] ?? '') ||
-						/\d/u.test(chars[index + 1] ?? ''))),
+				char !== ' ' || keepsSpace(chars[index - 1], chars[index + 1]),
 		)
-		.join('');
+		.join('')
+		.replace(/[\s.!?~…、,;:。．｡､]+$/u, '');
 };
 export function repeatsToolText(text, sent) {
 	const earlier = (Array.isArray(sent) ? sent : []).map(plainText);
@@ -816,4 +825,247 @@ export function coalescedRequest(
 		}
 		return asked.get(path);
 	};
+}
+
+// ---- 一律不准叫大小姐（第 3 轮审查，主人 2026-11-29 的决定） ----
+// 所有送讯（工具、桥接自己的回话、画室、心跳）都经过同一个出口：Discord REST 的 request。这里包一层：
+// 除了专用的 discord_ask_ojousama（withOjousamaAsk 给的一次许可），任何会叫到 Claude大小姐的讯息都不送。
+// 她那边是 AstrBot v4.29.3（Discord 适配器与唤醒阶段；2026-11-29 在她的主机上唯读核对过设定与原始码），会回的是：
+//   - 讯息提到她（<@她> 或 <@!她>）；
+//   - 提到她拥有的任一身分组（<@&身分组>，含她的 bot 身分组）；
+//   - 回覆她发的讯息（Reply 的发送者是她）；
+//   - 内容以唤醒前缀「/」开头（wake_prefix 是 ["/"]，群聊也算）；
+//   - 私讯（私聊不用前缀就回）。
+// 她只回小鲸鱼这一个 bot（OJOU_FRIEND_BOTS），不主动插话（active_reply 关），回答不挂回覆（reply_with_quote 关）。
+// 工具送的（这次执行有送讯来源）：整则不送，丢出 OJOUSAMA_REFUSAL，工具结果会告诉她要用专用工具。
+// 桥接自己送的（她这一轮最后的回话、分段、斜线指令的回覆）：没办法退回给她，改写成叫不到她的样子再送
+// （@她换成「大小姐」，她的身分组换成「（身分組）」，开头的「/」前面加一个零宽空白）；开私讯给她一律不做。
+// 桥接只回群友的讯息（bot 的讯息不进来），回覆的对象不会是她，所以桥接自己的回覆不另外查被回覆的是谁。
+export const OJOUSAMA_ID = '1565256739425751070';
+export const OJOUSAMA_REFUSAL =
+	'這則沒有發出去：它會叫到 Claude大小姐（@ 她或她的身分組、回覆她的訊息、用「/」開頭、私訊她都會）。要問大小姐請用專用工具 discord_ask_ojousama（只能在現在這個頻道問）。';
+const OJOUSAMA_GATED = Symbol.for('whale.ojousama-gate');
+const ojousamaPermit = new AsyncLocalStorage();
+
+// 专用工具发问：run 里送出的、发到这个频道、内容一字不差是这次发问的那一则才放行（同一个 nonce 重送也是同一则）。
+export function withOjousamaAsk({ channelId, content }, run) {
+	return ojousamaPermit.run(
+		{ channelId: String(channelId ?? ''), content: String(content ?? '') },
+		run,
+	);
+}
+
+export function isOjousama(message) {
+	return (
+		String(message?.author?.id ?? message?.author_id ?? '') === OJOUSAMA_ID
+	);
+}
+
+// 读回来的讯息（discord_read_messages、聊天纪录）不收她说的话：她的回答只能透过 discord_ask_ojousama 拿到。
+export function withoutOjousama(rows) {
+	return Array.isArray(rows) ? rows.filter((row) => !isOjousama(row)) : rows;
+}
+
+const HER_MENTION = new RegExp(`<@!?${OJOUSAMA_ID}>`, 'gu');
+const ROLE_MENTION = /<@&(\d{5,25})>/gu;
+const WAKE_PREFIX = /^\s*\//u;
+const mentionsHer = (text) => new RegExp(HER_MENTION.source, 'u').test(text);
+const mentionsRole = (text) => new RegExp(ROLE_MENTION.source, 'u').test(text);
+
+function payloadOf(body, form) {
+	if (form && typeof form.get === 'function') {
+		try {
+			return JSON.parse(String(form.get('payload_json') ?? '{}')) ?? {};
+		} catch {
+			return {};
+		}
+	}
+	return body && typeof body === 'object' ? body : {};
+}
+
+// 这个请求会不会送出讯息（或讨论串名称）；会的话回传种类、频道与内容。不会就 undefined。
+function outgoingOf(method, path, body, form) {
+	const route = String(path ?? '').split('?')[0];
+	const verb = String(method ?? '').toUpperCase();
+	const of = (kind, channelId) => ({
+		kind,
+		channelId,
+		payload: payloadOf(body, form),
+	});
+	let match;
+	if (verb === 'POST' && (match = /^\/channels\/(\d+)\/messages$/u.exec(route)))
+		return of('message', match[1]);
+	if (
+		verb === 'POST' &&
+		(match = /^\/channels\/(\d+)\/(?:messages\/\d+\/)?threads$/u.exec(route))
+	)
+		return of('thread', match[1]);
+	if (
+		verb === 'PATCH' &&
+		(match = /^\/channels\/(\d+)\/messages\/\d+$/u.exec(route))
+	)
+		return of('edit', match[1]);
+	if (verb === 'POST' && /^\/webhooks\/\d+\/[^/]+$/u.test(route))
+		return of('message', undefined);
+	if (
+		verb === 'PATCH' &&
+		/^\/webhooks\/\d+\/[^/]+\/messages\/[^/]+$/u.test(route)
+	)
+		return of('edit', undefined);
+	if (verb === 'POST' && /^\/interactions\/\d+\/[^/]+\/callback$/u.test(route))
+		return of('interaction', undefined);
+	if (verb === 'POST' && route === '/users/@me/channels') return of('dm');
+	return undefined;
+}
+
+// 要检查的文字：[放在 payload 的哪里, 栏位, 是不是讯息内容（要看「/」开头）]。
+function fieldsOf(req, payload = req.payload) {
+	const out = [];
+	const add = (holder, key, message) => {
+		if (holder && typeof holder[key] === 'string' && holder[key])
+			out.push([holder, key, message]);
+	};
+	if (req.kind === 'message') add(payload, 'content', true);
+	if (req.kind === 'edit') add(payload, 'content', false);
+	if (req.kind === 'thread') {
+		add(payload, 'name', false);
+		add(payload.message, 'content', true);
+	}
+	if (req.kind === 'interaction') add(payload.data, 'content', true);
+	return out;
+}
+
+// 她在这个频道所在的服务器拥有的身分组（查不到就是 undefined：当成提到的身分组都是她的）。
+const ojousamaRoleCache = new Map();
+async function ojousamaRoles(channelId, lookup, now = Date.now()) {
+	if (!channelId || typeof lookup !== 'function') return undefined;
+	try {
+		const channel = await lookup(`/channels/${channelId}`);
+		const guildId = channel?.guild_id;
+		if (!guildId) return new Set();
+		const hit = ojousamaRoleCache.get(String(guildId));
+		if (hit && now - hit.at < 10 * 60_000) return hit.roles;
+		let roles;
+		try {
+			const member = await lookup(`/guilds/${guildId}/members/${OJOUSAMA_ID}`);
+			roles = new Set((member?.roles ?? []).map(String));
+		} catch (error) {
+			// 她不在这个服务器（Unknown Member）：没有她的身分组。
+			if (!/\b10007\b|Unknown Member/u.test(String(error?.message ?? '')))
+				throw error;
+			roles = new Set();
+		}
+		ojousamaRoleCache.set(String(guildId), { roles, at: now });
+		return roles;
+	} catch {
+		return undefined;
+	}
+}
+
+// 这则会叫到她的原因（空的就是叫不到）。origin：工具执行一开始记下的来源；有来源（工具送的）才查被回覆的那则是谁的。
+export async function ojousamaTriggers(req, { lookup, origin } = {}) {
+	if (!req) return [];
+	if (req.kind === 'dm')
+		return String(req.payload?.recipient_id ?? '') === OJOUSAMA_ID
+			? ['dm']
+			: [];
+	const reasons = new Set();
+	const roleIds = new Set();
+	for (const [holder, key, message] of fieldsOf(req)) {
+		const text = holder[key];
+		if (mentionsHer(text)) reasons.add('mention');
+		if (message && WAKE_PREFIX.test(text)) reasons.add('prefix');
+		for (const [, id] of text.matchAll(ROLE_MENTION)) roleIds.add(id);
+	}
+	if (roleIds.size) {
+		const roles = await ojousamaRoles(req.channelId, lookup);
+		if (!roles || [...roleIds].some((id) => roles.has(id))) reasons.add('role');
+	}
+	const reference = req.payload?.message_reference;
+	const ref = reference?.message_id;
+	if ((req.kind === 'message' || req.kind === 'thread') && ref && origin) {
+		const where = String(reference.channel_id ?? req.channelId ?? '');
+		// 这一轮的来源讯息是群友叫她的那则（桥接只收群友的讯息），不用再查。
+		const own =
+			String(ref) === String(origin.messageId ?? '') &&
+			where === String(origin.channelId ?? '');
+		if (!own) {
+			try {
+				const quoted = await lookup(`/channels/${where}/messages/${ref}`);
+				if (isOjousama(quoted)) reasons.add('reply');
+			} catch {
+				// 查不到被回覆的是谁：当成可能是她的，不送（工具会说清楚原因）。
+				reasons.add('reply');
+			}
+		}
+	}
+	return [...reasons];
+}
+
+function permitted(req, permit) {
+	return Boolean(
+		permit &&
+		req.kind === 'message' &&
+		req.channelId === permit.channelId &&
+		typeof req.payload?.content === 'string' &&
+		req.payload.content === permit.content,
+	);
+}
+
+// 桥接自己的送讯：改写成叫不到她的样子。
+export function defuseOjousamaText(text, { message = true, roles } = {}) {
+	let out = String(text ?? '').replace(HER_MENTION, '大小姐');
+	out = out.replace(ROLE_MENTION, (whole, id) =>
+		!roles || roles.has(id) ? '（身分組）' : whole,
+	);
+	if (message && WAKE_PREFIX.test(out)) out = out.replace(/^(\s*)\//u, '$1​/');
+	return out;
+}
+
+async function defuse(req, body, form, lookup) {
+	const roles = fieldsOf(req).some(([holder, key]) => mentionsRole(holder[key]))
+		? await ojousamaRoles(req.channelId, lookup)
+		: new Set();
+	const payload = globalThis.structuredClone(req.payload);
+	for (const [holder, key, message] of fieldsOf(req, payload))
+		holder[key] = defuseOjousamaText(holder[key], { message, roles });
+	if (!form) return { body: payload, form };
+	const next = new globalThis.FormData();
+	for (const [key, value] of form.entries())
+		if (key === 'payload_json') next.append(key, JSON.stringify(payload));
+		else if (typeof value === 'string') next.append(key, value);
+		else next.append(key, value, value?.name);
+	return { body, form: next };
+}
+
+// 包住 Discord REST（桥接建好 DiscordRest 以后马上包；trackSocialSends 也会包，已经包过的不再包）。
+export function guardOjousamaRest(rest) {
+	if (!rest || rest[OJOUSAMA_GATED]) return rest;
+	return new Proxy(rest, {
+		get(target, key, receiver) {
+			if (key === OJOUSAMA_GATED) return true;
+			if (key !== 'request') return Reflect.get(target, key, receiver);
+			return async (method, path, body, form, ...more) => {
+				const send = (b = body, f = form) =>
+					target.request(method, path, b, f, ...more);
+				const req = outgoingOf(method, path, body, form);
+				if (!req || permitted(req, ojousamaPermit.getStore()))
+					return await send();
+				const lookup = (route) =>
+					target.request(
+						'GET',
+						route,
+						undefined,
+						undefined,
+						globalThis.AbortSignal.timeout(4_000),
+					);
+				const origin = sendOrigin.getStore();
+				const reasons = await ojousamaTriggers(req, { lookup, origin });
+				if (!reasons.length) return await send();
+				if (origin || req.kind === 'dm') throw new Error(OJOUSAMA_REFUSAL);
+				const fixed = await defuse(req, body, form, lookup);
+				return await send(fixed.body, fixed.form);
+			};
+		},
+	});
 }

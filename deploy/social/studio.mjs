@@ -54,6 +54,9 @@ export function progressPost(
 //   - 第一次看到的时间（之后重看不变）、贴进群过没有（posted）；
 //   - 这一轮可以交的：这则请求开过或动过的作品，而且最后看到那版以后没再动过（不然就是旧稿 stale）。
 //     不知道动的是哪件作品：全部当旧稿，要重看一次才又算现在的。
+// 第 3 轮审查：以前只交「最后看到的那一张」，画了新作品 B 以后回头看一眼旧稿，B 就被挤掉（期限到交不出 B）。
+// 现在每件作品各记最后看到的那版，交的时候挑：这一轮可以交、还没贴过的里面最近看的；都贴过了才回传贴过的那件
+// （画室就不再贴）；没有可以交的才回传最后看的那张（旧稿，画室不交）。
 export const KRITA_VIEW_ACTIONS = new Set([
 	'preview',
 	'deliver',
@@ -101,6 +104,11 @@ export function noteKritaVersion(
 	// 这次看到的就是画布现在的样子（之后再动过才变旧稿）。
 	row.mark = changeMark(turn, job);
 	turn.latest = { job, revision, data };
+	// 第 3 轮审查：每件作品各记最后看到的那版（最近看的排在最后）。
+	turn.byJob ??= new Map();
+	turn.byJob.delete(job);
+	turn.byJob.set(job, { job, revision, data });
+	if (turn.byJob.size > 8) turn.byJob.delete(turn.byJob.keys().next().value);
 }
 
 // 这一版贴进群了（中途的进度）：期限到时画室不再贴同一张。
@@ -110,20 +118,32 @@ export function noteKritaPosted(turn, job, revision) {
 }
 
 // 目前画到的版本（{ job, revision, data, at, posted, stale }）；没有就是 undefined。
-export function kritaVersion(turn) {
-	const latest = turn?.latest;
-	if (!latest) return undefined;
-	versionState(turn);
-	const row = turn.versions.get(versionKey(latest.job, latest.revision));
+const describeVersion = (turn, version) => {
+	const row = turn.versions.get(versionKey(version.job, version.revision));
 	return {
-		...latest,
+		job: version.job,
+		revision: version.revision,
+		data: version.data,
 		at: row?.at,
 		posted: row?.posted === true,
 		stale:
 			!row ||
-			!turn.drawn.has(latest.job) ||
-			row.mark !== changeMark(turn, latest.job),
+			!turn.drawn.has(version.job) ||
+			row.mark !== changeMark(turn, version.job),
 	};
+};
+export function kritaVersion(turn) {
+	const latest = turn?.latest;
+	if (!latest) return undefined;
+	versionState(turn);
+	const rows = [...(turn.byJob?.values() ?? [latest])]
+		.reverse()
+		.map((version) => describeVersion(turn, version));
+	return (
+		rows.find((row) => !row.stale && !row.posted) ??
+		rows.find((row) => !row.stale) ??
+		describeVersion(turn, latest)
+	);
 }
 
 export const STUDIO_TEXT = Object.freeze({

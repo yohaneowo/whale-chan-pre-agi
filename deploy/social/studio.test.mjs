@@ -2029,8 +2029,11 @@ test('#86 第 5 条（第 2 轮审查）：A 已贴→看 B→再看 A，还记�
 		{ job: A, revision: 'rev-1', data: Buffer.from('A1') },
 		3_000,
 	);
+	// 第 3 轮审查：回头看 A 不会挤掉还没贴过、这一轮可以交的 B。
+	assert.equal(kritaVersion(turn).job, B, '回头看 A：可以交的还是 B');
+	noteKritaPosted(turn, B, 'rev-1');
 	const back = kritaVersion(turn);
-	assert.equal(back.job, A);
+	assert.equal(back.job, A, '两件都贴过：回传最近看的 A');
 	assert.equal(back.posted, true, '回头看 A：A 那一版贴过了');
 	assert.equal(back.at, 1_000, '时间是第一次看到的，不是重看的');
 	assert.equal(back.stale, false, '画 B 不会让 A 变成旧稿');
@@ -2146,11 +2149,85 @@ test('#86 第 5 条（第 2 轮审查）：期限到时，A 贴过→看 B→再
 		await studio.idle;
 	};
 	await timeout(101);
-	assert.deepEqual(notes.at(-1), [ids(201), STUDIO_TEXT.partial, undefined]);
+	// 第 3 轮审查：A 贴过、B 还没贴：回头看 A 不会挤掉 B，期限到交 B。
+	assert.deepEqual(notes.at(-1), [ids(201), STUDIO_TEXT.partial, 'B1']);
 	await timeout(102);
 	assert.notEqual(
 		notes.at(-1)?.[2],
 		'OLD',
 		'重看的旧作品不能当成这次画的交出去',
 	);
+});
+
+// ---- #86 第 5 条（第 3 轮审查）：重看旧稿不能挤掉同一轮可以交的新稿 ----
+test('#86 第 5 条（第 3 轮审查）：画了新稿以后回头看一眼旧作品，期限到还是交新稿', async () => {
+	const {
+		Studio,
+		STUDIO_TEXT,
+		kritaVersion,
+		noteKritaAction,
+		noteKritaVersion,
+	} = await import('./studio.mjs');
+	const NEW = 'work-' + 'e'.repeat(24);
+	const OLD = 'work-' + 'f'.repeat(24);
+	const turn = {};
+	noteKritaAction(turn, 'start', NEW);
+	noteKritaVersion(turn, {
+		job: NEW,
+		revision: 'rev-3',
+		data: Buffer.from('NEW3'),
+	});
+	// 重看这一轮没开过、没动过的旧作品（旧稿）。
+	noteKritaVersion(turn, {
+		job: OLD,
+		revision: 'rev-1',
+		data: Buffer.from('OLD1'),
+	});
+	const best = kritaVersion(turn);
+	assert.equal(best.job, NEW, '可以交的新稿不能被重看的旧稿挤掉');
+	assert.equal(best.stale, false);
+	assert.equal(best.data.toString(), 'NEW3');
+	// 新稿之后又动过（还没重看）：没有可以交的，回传最后看的那张（旧稿，不交）。
+	noteKritaAction(turn, 'paint', NEW);
+	assert.equal(kritaVersion(turn).stale, true);
+
+	const notes = [];
+	const timers = manualTimers();
+	let released;
+	const studio = new Studio({
+		run: (item) => {
+			const own = {};
+			noteKritaAction(own, 'start', NEW);
+			noteKritaVersion(own, {
+				job: NEW,
+				revision: 'rev-1',
+				data: Buffer.from('NEW1'),
+			});
+			noteKritaVersion(own, {
+				job: OLD,
+				revision: 'rev-1',
+				data: Buffer.from('OLD1'),
+			});
+			turns[item.messageId] = own;
+			return new Promise((resolve) => {
+				released = resolve;
+			});
+		},
+		notify: async (item, text, _signal, image) =>
+			notes.push([item.messageId, text, image?.data?.toString()]),
+		latest: (item) => kritaVersion(turns[item.messageId] ?? {}),
+		timer: timers.timer,
+		deadlineMs: 600_000,
+		graceMs: 30_000,
+		log: () => {},
+	});
+	const turns = {};
+	studio.request(job(103));
+	await flush(30);
+	timers.fire(600_000);
+	await flush();
+	released({ delivered: 'preview', status: 'cancelled' });
+	await flush(30);
+	await studio.idle;
+	assert.deepEqual(notes.at(-1), [ids(203), STUDIO_TEXT.partial, 'NEW1']);
 });

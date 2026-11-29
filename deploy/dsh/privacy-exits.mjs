@@ -167,7 +167,7 @@ export function scanGateway(scopes, plugin) {
 // 例外写明理由。runtime 那边的 discordReadable 一定要呼叫关卡。
 export const DISCORD_EXEMPT = {
 	discord_ask_ojousama:
-		'只收大小姐回她这次发问的话（发问之后、大小姐本人的），不回传频道里别人的原文',
+		'只收大小姐回她这次发问的话（大小姐本人的、挂回覆指着这次发问或带着这次编号的），不回传频道里别人的原文',
 	discord_edit_message: '只看那则是不是她自己发的，不回传内容',
 	discord_delete_message: '只认站长或群主，只回传删了哪则',
 	discord_bulk_delete: '只认站长或群主，只回传删了几则',
