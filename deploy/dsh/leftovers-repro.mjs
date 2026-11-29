@@ -323,13 +323,16 @@ check(
 				problems.push('B 还没贴过，却记成贴过');
 			now += 10_000;
 			await run({ action: 'preview', job: A });
+			// 第 3 轮审查：回头看 A（贴过）不会挤掉还没贴过、这一轮可以交的 B（A 记得贴过由 studio.test.mjs 验）。
 			const back = krita.kritaLatest(runtime, source.messageId);
-			if (back?.job !== A) problems.push('（前提）最后看的是 A');
-			else {
-				if (back.posted !== true)
-					problems.push('A 贴过→看 B→再看 A：忘了 A 贴过（期限到会再贴一次）');
-				if (back.stale === true) problems.push('画 B 不该让 A 变成旧稿');
-			}
+			if (back?.job === A && back.posted !== true)
+				problems.push('A 贴过→看 B→再看 A：忘了 A 贴过（期限到会再贴一次）');
+			else if (back?.job !== B)
+				problems.push(
+					'A 贴过→看 B→再看 A：还没贴过的 B 被挤掉了（期限到交不出 B）',
+				);
+			else if (back.posted === true || back.stale === true)
+				problems.push('B 还没贴过、也没再动过，却记成贴过或旧稿');
 			// 另一则请求：只重看以前的作品（这一轮没开过、没动过）。
 			const other = fakeRuntime({ discordRest: fakeRest() });
 			const viewOnly = tools(other.runtime);
