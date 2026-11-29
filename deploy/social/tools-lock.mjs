@@ -1,6 +1,6 @@
-// 日记本上锁的 DSH 外挂：把读写档工具换成上锁的版本、bash 以外的子程序也改走 dsh-tools、不准提权到
-// danger-full-access。设计与部署见 deploy/lock/README.md；逻辑在 tools-lock-core.mjs。
-// 要跟 cordis.patch.yml 一起用：sandbox 的 runnerCommand 指到 run.py、停用原本的 fs-sandbox。
+// 日记本上锁的 DSH 外挂：把读写档工具换成上锁的版本、bash 与其他子程序依会话的可见范围交给不同帐号的执行代理、
+// 不准提权到 danger-full-access。设计与部署见 deploy/lock/README.md；逻辑在 tools-lock-core.mjs。
+// 要跟 cordis.patch.yml 一起用：sandbox 的 runnerCommand 指到 run.py（不带 socket）、停用原本的 fs-sandbox。
 import { readFileSync } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import net from 'node:net';
@@ -24,10 +24,12 @@ import {
 export const name = 'tools-lock';
 export const inject = ['tools', 'subprocess', 'sandboxPolicy'];
 
+// classes：[{ name, socket, roots, tmp, group }]（group：那个帐号的群组名，新档交给它）；
+// remaps：[{ from, class, workspace }]（会话工作目录在帐号进不去的地方，例如心跳会话）。
 export const Config = z.object({
-	socket: z.string().default('/run/dsh-tools/tools.sock'),
 	runner: z.array(z.string()).default([]),
-	toolsGroup: z.string().default('dsh-tools'),
+	classes: z.array(z.any()).default([]),
+	remaps: z.array(z.any()).default([]),
 	fsTools: z.array(z.string()).default(FS_TOOLS),
 	routeTools: z.array(z.string()).default(ROUTE_TOOLS),
 	fs: z.any(),
@@ -49,20 +51,26 @@ function wrapMethod(ctx, service, method, make) {
 export function apply(ctx, config) {
 	const runner = config.runner;
 	if (!runner.length) throw new Error('tools-lock：config.runner 没设');
+	if (!config.classes.length)
+		throw new Error('tools-lock：config.classes 没设');
+	let groups = '';
+	try {
+		groups = readFileSync('/etc/group', 'utf8');
+	} catch {
+		groups = '';
+	}
+	const classes = config.classes.map((cls) => ({
+		...cls,
+		gid: groupId(groups, cls.group ?? ''),
+	}));
 	const lock = createToolsLock({
-		runner: [...runner, '--socket', config.socket],
+		runner,
+		classes,
+		remaps: config.remaps,
 		fsTools: config.fsTools,
 		routeTools: config.routeTools,
 	});
-	let toolsGid;
-	try {
-		toolsGid = groupId(readFileSync('/etc/group', 'utf8'), config.toolsGroup);
-	} catch {
-		toolsGid = undefined;
-	}
 	const io = createBrokerIO({
-		socket: config.socket,
-		toolsGid,
 		deps: { net, fsp, os, Buffer, setTimeout, clearTimeout },
 	});
 	const Locked = lockFileSystem(
@@ -105,15 +113,26 @@ export function apply(ctx, config) {
 			'request',
 			(original) =>
 				async function (request, ...rest) {
-					if (lock.rejectsEscalation(request)) return 'rejected';
+					// 失败就拒绝：判断本身出错也当成拒绝。
+					let reject;
+					try {
+						reject = lock.rejectsEscalation(request);
+					} catch {
+						reject = true;
+					}
+					if (reject) return 'rejected';
 					return original.call(this, request, ...rest);
 				},
 		);
 	});
 	journal(
-		`已上锁：读写档工具先请 ${config.toolsGroup} 开档` +
-			`，子程序改道 ${routed ? '有' : '没有'}，模式夹住 ${clamped ? '有' : '没有'}` +
-			`，${toolsGid === undefined ? '找不到群组 ' + config.toolsGroup : 'gid ' + toolsGid}`,
+		`已上锁：工作区 ${classes
+			.map(
+				(cls) =>
+					`${cls.name}（${cls.gid === undefined ? '找不到群组 ' + cls.group : 'gid ' + cls.gid}）`,
+			)
+			.join('、')}` +
+			`，子程序改道 ${routed ? '有' : '没有'}，模式夹住 ${clamped ? '有' : '没有'}`,
 	);
 	setTimeout(() => {
 		if (!guarded) journal('提权拦截还没接上（approval 服务不在）');

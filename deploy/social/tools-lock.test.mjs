@@ -2,9 +2,17 @@
 // 真的帐号、权限与 DSH 宿主在 VM 沙盒测（deploy/lock/lock-sandbox.sh）。
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
+import * as fsp from 'node:fs/promises';
+import net from 'node:net';
+import os from 'node:os';
+import { join } from 'node:path';
+import process from 'node:process';
 import { test } from 'node:test';
+import { clearTimeout, setTimeout } from 'node:timers';
 import {
 	DENIED_TEXT,
+	NO_WORKSPACE_TEXT,
+	createBrokerIO,
 	createToolsLock,
 	groupId,
 	lockFileSystem,
@@ -102,8 +110,8 @@ function fakeIO({ allowed = {}, same = true } = {}) {
 	let next = 10;
 	return {
 		log,
-		probe: async (path, need) => {
-			log.push(['probe', path, need]);
+		probe: async (path, need, cls) => {
+			log.push(['probe', path, need, cls?.name]);
 			const rule = allowed[path];
 			if (rule === 'ENOENT') return { ok: false, code: 'ENOENT' };
 			if (!rule || (rule !== '*' && !rule.includes(need)))
@@ -122,13 +130,18 @@ function fakeIO({ allowed = {}, same = true } = {}) {
 			return {
 				fd,
 				dev: '1',
-				ino: same ? String(path.length) : '999',
+				// 主机上的 /var/lib/dsh-tools-tmp/<名字> 就是那个帐号看到的 /tmp。
+				ino: same
+					? String(
+							path.replace(/^\/var\/lib\/dsh-tools-tmp\/\w+/, '/tmp').length,
+						)
+					: '999',
 				close: async () => log.push(['close', fd]),
 			};
 		},
 		fdPath: (fd) => `/proc/self/fd/${fd}`,
 		lstatId: async (path) => ({ dev: '1', ino: String(path.length) }),
-		share: async (path) => log.push(['share', path]),
+		share: async (path, cls) => log.push(['share', path, cls?.name]),
 		scratch: async () => ({
 			path: '/scratch',
 			remove: async () => log.push(['scratch-removed']),
@@ -141,17 +154,35 @@ function fakeIO({ allowed = {}, same = true } = {}) {
 	};
 }
 
-const RUNNER = [
-	'/usr/bin/python3',
-	'-I',
-	'-S',
-	'/opt/lock/run.py',
-	'--socket',
-	'/run/t.sock',
+const RUNNER = ['/usr/bin/python3', '-I', '-S', '/opt/lock/run.py'];
+// 依可见范围分的工作区：群聊一个帐号（含心跳会话借用的工作区），主人私讯另一个帐号。
+const CLASSES = [
+	{
+		name: 'group',
+		socket: '/run/dsh-tools/group.sock',
+		roots: ['/ws', '/hb'],
+		tmp: '/var/lib/dsh-tools-tmp/group',
+		gid: 982,
+	},
+	{
+		name: 'owner',
+		socket: '/run/dsh-tools/owner.sock',
+		roots: ['/own'],
+		tmp: '/var/lib/dsh-tools-tmp/owner',
+		gid: 983,
+	},
 ];
+const REMAPS = [
+	{ from: '/home/.dsh/heartbeat', class: 'group', workspace: '/hb' },
+];
+const GROUP_SOCKET = ['--socket', '/run/dsh-tools/group.sock'];
 
 function setup(options) {
-	const lock = createToolsLock({ runner: RUNNER });
+	const lock = createToolsLock({
+		runner: RUNNER,
+		classes: CLASSES,
+		remaps: REMAPS,
+	});
 	const io = fakeIO(options);
 	const Locked = lockFileSystem(FakeSandboxed, FakeLocal, FsError, lock, io);
 	const fs = new Locked();
@@ -160,7 +191,11 @@ function setup(options) {
 			resolve: () => ({ mode: 'workspace-write', workspaceRoot: '/ws' }),
 		},
 	};
-	const inTool = (tool, fn) => lock.wrapExecute({ name: tool }, fn);
+	const inTool = (tool, fn, cwd = '/ws') =>
+		lock.wrapExecute(
+			{ name: tool, agent: { session: { header: { cwd } } } },
+			fn,
+		);
 	return { lock, io, fs, inTool };
 }
 
@@ -187,7 +222,7 @@ test('read 碰记忆资料夹：dsh-tools 开不了，就不读，回「锁起�
 			error.message.includes(DENIED_TEXT),
 	);
 	assert.deepEqual(fs.calls, []);
-	assert.deepEqual(io.log, [['probe', '/mem/notes/a.md', 'read']]);
+	assert.deepEqual(io.log, [['probe', '/mem/notes/a.md', 'read', 'group']]);
 });
 
 test('read 自己的档：经由 dsh-tools 核对过、dsh 自己开的那个档去读', async () => {
@@ -254,7 +289,7 @@ test('串流读：读完才关档', async () => {
 	assert.deepEqual(io.log.at(-1), ['close', 10]);
 });
 
-test('write 新档：不准 danger-full-access、经由开好的资料夹写、新档交给 dsh-tools 群组', async () => {
+test('write 新档：不准 danger-full-access、经由开好的资料夹写、新档交给这个工作区的帐号', async () => {
 	const { fs, io, inTool } = setup({
 		allowed: { '/ws/new.py': 'ENOENT', '/ws': ['create'] },
 	});
@@ -279,7 +314,10 @@ test('write 新档：不准 danger-full-access、经由开好的资料夹写、�
 	]);
 	assert.ok(
 		io.log.some(
-			(row) => row[0] === 'share' && row[1] === '/proc/self/fd/10/new.py',
+			(row) =>
+				row[0] === 'share' &&
+				row[1] === '/proc/self/fd/10/new.py' &&
+				row[2] === 'group',
 		),
 	);
 	assert.equal(out.operation, 'create');
@@ -367,6 +405,7 @@ test('子程序：grep 的 ripgrep 改走 dsh-tools；已经走的、不是那�
 	const rg = { argv: ['/opt/rg', '--no-config', 'x'], cwd: '/ws' };
 	assert.deepEqual(inTool('grep', () => lock.routeSpawn(rg)).argv, [
 		...RUNNER,
+		...GROUP_SOCKET,
 		'--',
 		'/opt/rg',
 		'--no-config',
@@ -375,10 +414,16 @@ test('子程序：grep 的 ripgrep 改走 dsh-tools；已经走的、不是那�
 	const confined = {
 		argv: [...RUNNER, '--tmpfs', '/tmp', '--', 'bash', '-c', 'ls'],
 	};
-	assert.equal(
-		inTool('bash', () => lock.routeSpawn(confined)),
-		confined,
-	);
+	assert.deepEqual(inTool('bash', () => lock.routeSpawn(confined)).argv, [
+		...RUNNER,
+		...GROUP_SOCKET,
+		'--tmpfs',
+		'/tmp',
+		'--',
+		'bash',
+		'-c',
+		'ls',
+	]);
 	assert.equal(
 		inTool('skill', () => lock.routeSpawn(rg)),
 		rg,
@@ -413,3 +458,140 @@ test('/etc/group 找 gid', () => {
 	assert.equal(groupId('root:x:0:\ndsh-tools:x:982:dsh\n', 'dsh-tools'), 982);
 	assert.equal(groupId('root:x:0:\n', 'dsh-tools'), undefined);
 });
+
+// —— 第 1 轮审查 ——
+
+test('High 1：群聊、主人私讯、心跳会话的 bash 各接各的执行代理（不同帐号，互相读不到）', () => {
+	const { lock, inTool } = setup();
+	const confined = (root) => ({
+		argv: [...RUNNER, '--tmpfs', '/tmp', '--bind', root, root, '--', 'ls'],
+	});
+	const group = inTool('bash', () => lock.routeSpawn(confined('/ws')), '/ws');
+	assert.deepEqual(group.argv.slice(RUNNER.length, RUNNER.length + 2), [
+		'--socket',
+		'/run/dsh-tools/group.sock',
+	]);
+	const room = inTool(
+		'bash',
+		() => lock.routeSpawn(confined('/ws/room')),
+		'/ws/room',
+	);
+	assert.ok(room.argv.includes('/run/dsh-tools/group.sock'));
+	const owner = inTool('bash', () => lock.routeSpawn(confined('/own')), '/own');
+	assert.deepEqual(owner.argv.slice(RUNNER.length, RUNNER.length + 2), [
+		'--socket',
+		'/run/dsh-tools/owner.sock',
+	]);
+	assert.ok(!owner.argv.includes('/run/dsh-tools/group.sock'));
+	// 心跳会话的工作目录在 dsh 的家目录（dsh-tools 进不去）：借用群聊帐号的 /hb。
+	const heartbeat = inTool(
+		'bash',
+		() => lock.routeSpawn(confined('/home/.dsh/heartbeat')),
+		'/home/.dsh/heartbeat',
+	);
+	assert.deepEqual(heartbeat.argv.slice(RUNNER.length, RUNNER.length + 4), [
+		'--socket',
+		'/run/dsh-tools/group.sock',
+		'--workspace',
+		'/hb',
+	]);
+});
+
+test('High 1：不认得的工作目录（例如 /root、/ws-evil）不给任何执行代理（失败就拒绝）', () => {
+	const { lock, inTool } = setup();
+	for (const cwd of ['/root', '/ws-evil', '/', null]) {
+		const out = inTool(
+			'bash',
+			() => lock.routeSpawn({ argv: [...RUNNER, '--', 'ls'] }),
+			cwd,
+		);
+		assert.ok(out.argv.includes('--no-workspace'), String(cwd));
+		assert.ok(!out.argv.includes('--socket'), String(cwd));
+	}
+});
+
+test('High 1：读写档工具在私讯会话问私讯的帐号、在群聊问群聊的帐号', async () => {
+	const { fs, io, inTool } = setup({
+		allowed: { '/own/plan.md': ['read'], '/ws/a.txt': ['read'] },
+	});
+	await inTool('read', () => fs.readText(target('/own/plan.md')), '/own');
+	assert.deepEqual(io.log[0], ['probe', '/own/plan.md', 'read', 'owner']);
+	await inTool('read', () => fs.readText(target('/ws/a.txt')), '/ws');
+	assert.deepEqual(io.log.at(-3), ['probe', '/ws/a.txt', 'read', 'group']);
+});
+
+test('High 1：没有工作区的会话，读写档工具一律不给', async () => {
+	const { fs, io, inTool } = setup({ allowed: { '/ws/a.txt': ['read'] } });
+	await assert.rejects(
+		inTool('read', () => fs.readText(target('/ws/a.txt')), '/root'),
+		(error) =>
+			error.code === 'FS_PERMISSION_DENIED' &&
+			error.message.includes(NO_WORKSPACE_TEXT),
+	);
+	assert.deepEqual(io.log, []);
+});
+
+test('High 1：每个工作区有自己的 /tmp；dsh 照那个帐号的 /tmp 在主机上的位置开档', async () => {
+	const { fs, io, inTool } = setup({ allowed: { '/tmp/x.png': ['read'] } });
+	await inTool('read_image', () => fs.readBytes(target('/tmp/x.png')), '/ws');
+	assert.deepEqual(
+		io.log.find((row) => row[0] === 'open'),
+		['open', '/var/lib/dsh-tools-tmp/group/x.png', 'read', 10],
+	);
+});
+
+test('提权检查失败就拒绝：看不懂、写法不一样、提到 danger-full-access 的一律拒绝', () => {
+	const { lock } = setup();
+	for (const [index, request] of [
+		{ reason: 'escalate sandbox to danger-full-access: read memory' },
+		{ reason: 'escalate sandbox to  danger-full-access: x' },
+		{ reason: 'Escalate sandbox to DANGER-FULL-ACCESS: x' },
+		{ reason: 'escalate sandbox to "danger-full-access": x' },
+		{ reason: 'escalate sandbox to full-access: x' },
+		{ reason: 'escalate sandbox to something-new: x' },
+		{ reason: 'ok', displayReason: { zh: '允许 danger-full-access' } },
+		{ reason: 'sandbox: widen this call' },
+		{
+			get reason() {
+				throw new Error('boom');
+			},
+		},
+	].entries())
+		assert.ok(lock.rejectsEscalation(request), `第 ${index} 个`);
+	assert.ok(
+		!lock.rejectsEscalation({
+			reason: 'escalate sandbox to workspace-write: write a file',
+		}),
+	);
+	assert.ok(!lock.rejectsEscalation({ reason: 'run the deploy command' }));
+});
+
+test(
+	'High 3：新档分享照「开好的档」改权限；名字被换成捷径时，不会改到捷径指过去的档',
+	{
+		skip: process.platform !== 'linux' && '要 Linux（O_NOFOLLOW、fchmod）',
+	},
+	async () => {
+		const dir = await fsp.mkdtemp(join(os.tmpdir(), 'tools-lock-share-'));
+		try {
+			const victim = join(dir, 'victim.md');
+			await fsp.writeFile(victim, 'private', { mode: 0o600 });
+			await fsp.chmod(victim, 0o600);
+			const link = join(dir, 'new.py');
+			await fsp.symlink(victim, link);
+			const io = createBrokerIO({
+				deps: { net, fsp, os, Buffer, setTimeout, clearTimeout },
+			});
+			await io.share(link, { name: 'group' });
+			assert.equal((await fsp.stat(victim)).mode & 0o777, 0o600);
+			// 真的新档：改成 0660（工作区的预设 ACL 让那个帐号读写得到）。
+			const real = join(dir, 'real.py');
+			await fsp.writeFile(real, 'x', { mode: 0o600 });
+			await fsp.chmod(real, 0o600);
+			assert.equal(await io.share(real, { name: 'group' }), true);
+			assert.equal((await fsp.stat(real)).mode & 0o777, 0o660);
+		} finally {
+			await fsp.rm(dir, { recursive: true, force: true });
+		}
+	},
+);

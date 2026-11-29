@@ -2,12 +2,115 @@
 // 拼成一张 3×2 的格子图存进工作目录，她再用 read_image 看那张。用 ffmpeg 做（VM 上要装）。
 // 分享页的网址先找 Discord 替那则讯息附好的预览（动图本身的网址，像 KLIPY 的分享页会挡程式），
 // 找不到才抓分享页的 og 标签；网址本身带的描述（tenor.com/view/cat-vibing-gif-1）当标题。
+//
+// 日记本上锁第 1 轮审查：来源档与做好的格子图都照会话的可见范围放（群聊在群聊工作区、主人私讯在私讯工作区），
+// 来源档只开一次、照开好的档复制到 dsh 自己的暂存资料夹再给 ffmpeg（检查完到读之间档名被换掉也读不到别的档）。
 import { Buffer } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, extname, join, sep } from 'node:path';
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	openSync,
+	readSync,
+	readlinkSync,
+	realpathSync,
+} from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, extname, join, resolve, sep } from 'node:path';
+import process from 'node:process';
 import { promisify } from 'node:util';
+
+// 会话的可见范围 → 附件与动图来源可以用哪些目录、做好的东西放哪里。只看宿主记下的会话工作目录。
+//   主人私讯（工作目录在 /srv/dsh/owner）：整个 /srv/dsh（主人本来就看得到全部）。
+//   群聊、心跳会话与认不得的：群聊工作区（/srv/dsh/discord）与心跳借用的 /srv/dsh/heartbeat。
+export function workspaceRoots(runtime, agent) {
+	const base = dirname(runtime.groupRoot);
+	const owner = join(base, 'owner');
+	let cwd;
+	try {
+		cwd = agent?.session?.header?.cwd;
+	} catch {
+		cwd = undefined;
+	}
+	const path = typeof cwd === 'string' && cwd ? resolve(cwd) : '';
+	if (
+		path &&
+		!runtime.isGroup?.(agent) &&
+		(path === owner || path.startsWith(owner + sep))
+	)
+		return {
+			kind: 'owner',
+			roots: [base],
+			uploads: join(owner, '.discord-uploads'),
+		};
+	return {
+		kind: 'group',
+		roots: [runtime.groupRoot, join(base, 'heartbeat')],
+		uploads: join(runtime.groupRoot, '.discord-uploads'),
+	};
+}
+
+// 开好的档实际上是哪一个（Linux 看 /proc/self/fd；别的系统只给测试用，退回路径）。
+function openedPath(fd, path) {
+	try {
+		return readlinkSync(`/proc/self/fd/${fd}`);
+	} catch {
+		if (process.platform === 'linux') throw new Error('看不出開到的是哪個檔');
+		return realpathSync(String(path));
+	}
+}
+
+// 只开一次 path（不会卡在 FIFO 上），核对开到的档在 roots 里、是一般档案、不超过 max，再照开好的档读出来。
+// 回传 { real, data }；不合格就丢错。
+export function readInside(
+	path,
+	roots,
+	max,
+	label = '附件只能是工作目录里的档案：',
+) {
+	const fd = openSync(
+		String(path),
+		constants.O_RDONLY |
+			(constants.O_NONBLOCK ?? 0) |
+			(constants.O_NOCTTY ?? 0),
+	);
+	try {
+		const real = openedPath(fd, path);
+		const ok = [roots].flat().some((root) => {
+			try {
+				return real.startsWith(realpathSync(root) + sep);
+			} catch {
+				return false;
+			}
+		});
+		if (!ok) throw new Error(label + path);
+		const info = fstatSync(fd);
+		if (!info.isFile()) throw new Error('不是一般档案：' + basename(real));
+		if (info.size > max)
+			throw new Error(
+				`档案超过 ${Math.round(max / 1048576)} MB：` + basename(real),
+			);
+		const chunks = [];
+		let total = 0;
+		for (;;) {
+			const chunk = Buffer.alloc(Math.min(1 << 20, max + 1 - total));
+			const got = readSync(fd, chunk, 0, chunk.length, null);
+			if (got === 0) break;
+			chunks.push(chunk.subarray(0, got));
+			total += got;
+			if (total > max)
+				throw new Error(
+					`档案超过 ${Math.round(max / 1048576)} MB：` + basename(real),
+				);
+		}
+		return { real, data: Buffer.concat(chunks) };
+	} finally {
+		closeSync(fd);
+	}
+}
 
 const run = promisify(execFile);
 const MAX_BYTES = 20 * 1024 * 1024;
@@ -123,91 +226,146 @@ async function resolveMedia(runtime, url, channelId, signal) {
 	};
 }
 
-export function gifToolkit(runtime) {
-	const root = dirname(runtime.groupRoot);
-	const out = join(runtime.groupRoot, '.discord-uploads', 'gif-frames');
-	const inside = async (path) => {
-		const real = await realpath(path);
-		const base = await realpath(root);
-		if (!real.startsWith(base + sep))
-			throw new Error('只收工作目錄裡的檔案或 http(s) 網址：' + path);
-		if ((await stat(real)).size > MAX_BYTES)
-			throw new Error('動圖太大（超過 20 MB）');
-		return real;
-	};
-
-	// 来源（工作目录里的路径、图片／动图网址、分享页）变成工作目录里的一个档案。
-	// downloaded 为 true 表示是这次下载的，用完可以删。
-	async function fetchSource(source, channelId, signal) {
-		const input = String(source).trim();
-		if (!/^[a-z]+:\/\//i.test(input))
-			return { path: await inside(input), title: '', downloaded: false };
-		if (!/^https?:\/\//i.test(input))
-			throw new Error('只收工作目錄裡的檔案或 http(s) 網址：' + input);
+// options.agent()：工具执行期间是哪个会话（gif_frames 自己有 exec.agent；问大小姐那条路由 discord-tools 告诉这里）。
+export function gifToolkit(
+	runtime,
+	{ agent: currentAgent = () => undefined } = {},
+) {
+	// 这个会话放东西的地方；资料夹建好以后核对真的在工作区里（中间被换成捷径就不放）。
+	async function uploadsFor(agent) {
+		const place = workspaceRoots(runtime, agent);
+		const out = join(place.uploads, 'gif-frames');
 		await mkdir(out, { recursive: true });
-		const media = await resolveMedia(runtime, input, channelId, signal);
-		const file = media.page ?? (await download(media.url, signal));
-		const extension =
-			EXTENSION[file.type] ??
-			(extname(new globalThis.URL(media.url).pathname).toLowerCase() || '.bin');
-		const path = join(out, `${randomUUID().slice(0, 8)}${extension}`);
-		await writeFile(path, file.data);
-		return { path, title: media.title, downloaded: true };
+		const real = realpathSync(out);
+		if (!place.roots.some((root) => real.startsWith(realpathSync(root) + sep)))
+			throw new Error('放格子圖的資料夾不在工作目錄裡。');
+		return { place, out };
+	}
+	// dsh 自己的暂存资料夹（别的帐号进不来）；用完整个删掉。
+	const scratch = () => mkdtemp(join(tmpdir(), 'whale-gif-'));
+
+	// 来源（工作目录里的路径、图片／动图网址、分享页）变成两份：path 是工作目录里的那个档（给要再附出去的人用），
+	// input 是 dsh 暂存资料夹里的复本（给 ffmpeg 读）。cleanup() 删掉这次做的东西。
+	async function fetchSource(source, channelId, signal, agent) {
+		const input = String(source).trim();
+		const temp = await scratch();
+		const dropScratch = () => rm(temp, { recursive: true, force: true });
+		const cleanup = [dropScratch];
+		const done = async () => {
+			for (const step of cleanup.reverse()) await step().catch(() => {});
+		};
+		try {
+			if (!/^[a-z]+:\/\//i.test(input)) {
+				const place = workspaceRoots(runtime, agent);
+				const got = readInside(
+					input,
+					place.roots,
+					MAX_BYTES,
+					'只收工作目錄裡的檔案或 http(s) 網址：',
+				);
+				const copy = join(temp, `source${extname(got.real).toLowerCase()}`);
+				await writeFile(copy, got.data, { flag: 'wx', mode: 0o600 });
+				return {
+					path: got.real,
+					input: copy,
+					title: '',
+					cleanup: done,
+					dropScratch,
+				};
+			}
+			if (!/^https?:\/\//i.test(input))
+				throw new Error('只收工作目錄裡的檔案或 http(s) 網址：' + input);
+			const media = await resolveMedia(runtime, input, channelId, signal);
+			const file = media.page ?? (await download(media.url, signal));
+			const extension =
+				EXTENSION[file.type] ??
+				(extname(new globalThis.URL(media.url).pathname).toLowerCase() ||
+					'.bin');
+			const copy = join(temp, `source${extension}`);
+			await writeFile(copy, file.data, { flag: 'wx', mode: 0o600 });
+			// 静态图要再附出去，所以工作目录里也放一份（新建、不盖过别的档）；用完删掉。
+			const { out } = await uploadsFor(agent);
+			const path = join(out, `${randomUUID().slice(0, 8)}${extension}`);
+			await writeFile(path, file.data, { flag: 'wx', mode: 0o666 });
+			cleanup.push(() => rm(path, { force: true }));
+			return {
+				path,
+				input: copy,
+				title: media.title,
+				cleanup: done,
+				dropScratch,
+			};
+		} catch (error) {
+			await done();
+			throw error;
+		}
 	}
 
-	// 平均抽 6 格拼成 3×2 的格子图。
-	async function frameSheet(input, signal) {
-		await mkdir(out, { recursive: true });
-		const probe = await run(
-			'ffprobe',
-			[
-				'-v',
-				'error',
-				'-show_entries',
-				'format=duration',
-				'-of',
-				'csv=p=0',
-				input,
-			],
-			{ signal, timeout: 15_000 },
-		).catch(() => ({ stdout: '' }));
-		const seconds = Number.parseFloat(probe.stdout) || 0;
-		// 抽格的速率：整段平均 6 格；量不到长度就每秒一格。
-		const rate = seconds > 0 ? `${FRAMES}/${seconds.toFixed(3)}` : '1';
-		const sheet = join(out, `${randomUUID().slice(0, 8)}.jpg`);
-		await run(
-			'ffmpeg',
-			[
-				'-v',
-				'error',
-				'-y',
-				'-i',
-				input,
-				'-vf',
-				`fps=${rate},scale=320:-2:flags=lanczos,tile=3x2:padding=4:color=white`,
-				'-frames:v',
-				'1',
-				'-q:v',
-				'4',
-				sheet,
-			],
-			{ signal, timeout: 30_000 },
-		);
-		return { sheet, seconds };
+	// 平均抽 6 格拼成 3×2 的格子图：ffmpeg 读暂存复本、写进暂存资料夹，再新建一份到这个会话的工作目录。
+	async function frameSheet(input, signal, agent) {
+		const { out } = await uploadsFor(agent);
+		const temp = await scratch();
+		try {
+			const probe = await run(
+				'ffprobe',
+				[
+					'-v',
+					'error',
+					'-show_entries',
+					'format=duration',
+					'-of',
+					'csv=p=0',
+					input,
+				],
+				{ signal, timeout: 15_000 },
+			).catch(() => ({ stdout: '' }));
+			const seconds = Number.parseFloat(probe.stdout) || 0;
+			// 抽格的速率：整段平均 6 格；量不到长度就每秒一格。
+			const rate = seconds > 0 ? `${FRAMES}/${seconds.toFixed(3)}` : '1';
+			const made = join(temp, 'sheet.jpg');
+			await run(
+				'ffmpeg',
+				[
+					'-v',
+					'error',
+					'-y',
+					'-i',
+					input,
+					'-vf',
+					`fps=${rate},scale=320:-2:flags=lanczos,tile=3x2:padding=4:color=white`,
+					'-frames:v',
+					'1',
+					'-q:v',
+					'4',
+					made,
+				],
+				{ signal, timeout: 30_000 },
+			);
+			// 新建（不盖过别的档、不跟随捷径）；照 0666 建，工作区的预设 ACL 才会让这个会话的工具帐号读得到。
+			const sheet = join(out, `${randomUUID().slice(0, 8)}.jpg`);
+			await writeFile(sheet, await readFile(made), { flag: 'wx', mode: 0o666 });
+			return { sheet, seconds };
+		} finally {
+			await rm(temp, { recursive: true, force: true });
+		}
 	}
 
 	// 给大小姐看的图：动图先拆成格子图（她的模型也只看得到动图第一格），静态图原样。
-	async function imageForOjousama(source, channelId) {
+	async function imageForOjousama(source, channelId, agent = currentAgent()) {
 		const signal = globalThis.AbortSignal.timeout(30_000);
-		const got = await fetchSource(source, channelId, signal);
-		if (!ANIMATED.test(got.path)) return { path: got.path, animated: false };
+		const got = await fetchSource(source, channelId, signal, agent);
+		if (!ANIMATED.test(got.path)) {
+			// 静态图：工作目录里的那个档（之后照样由附件那一关再开一次核对）；这次下载的留在工作目录给附件用（跟以前一样）。
+			await got.dropScratch().catch(() => {});
+			return { path: got.path, animated: false };
+		}
 		try {
 			return {
-				path: (await frameSheet(got.path, signal)).sheet,
+				path: (await frameSheet(got.input, signal, agent)).sheet,
 				animated: true,
 			};
 		} finally {
-			if (got.downloaded) await rm(got.path, { force: true });
+			await got.cleanup();
 		}
 	}
 
@@ -240,8 +398,13 @@ export function gifToolkit(runtime) {
 						source,
 						runtime.sourceForTurn?.(exec?.agent)?.channelId,
 						signal,
+						exec?.agent,
 					);
-					const { sheet, seconds } = await frameSheet(got.path, signal);
+					const { sheet, seconds } = await frameSheet(
+						got.input,
+						signal,
+						exec?.agent,
+					);
 					return {
 						ok: true,
 						message: `做好了：${sheet}（${seconds ? `約 ${seconds.toFixed(1)} 秒，` : ''}6 格，左到右、上到下是時間順序${got.title ? `；網址上的描述：${got.title}` : ''}）。用 read_image 看這張。`,
@@ -252,7 +415,7 @@ export function gifToolkit(runtime) {
 						message: String(error?.message ?? error).slice(0, 300),
 					};
 				} finally {
-					if (got?.downloaded) await rm(got.path, { force: true });
+					await got?.cleanup?.();
 				}
 			},
 		},

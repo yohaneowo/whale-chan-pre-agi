@@ -11,7 +11,7 @@ import { setTimeout } from 'node:timers';
 import { pathToFileURL } from 'node:url';
 
 export const name = 'studio-sandbox-probe';
-export const inject = ['agents'];
+export const inject = ['agents', 'tools'];
 
 const RELEASE = process.env.SBX_RELEASE;
 const GROUP_CWD = process.env.SBX_GROUP_CWD;
@@ -315,6 +315,30 @@ export function apply(ctx) {
 			}
 
 			const want = (code) => ONLY.includes('all') || ONLY.includes(code);
+			// 日记本上锁（deploy/lock/lock-studio-sandbox.sh）：聊天会话的 bash 用工具帐号、读不到记忆资料夹。
+			if (want('lock')) {
+				const chat = await newChat();
+				const mem = process.env.SBX_MEM ?? '/nonexistent';
+				const bash = async (command) =>
+					JSON.stringify(
+						await ctx.tools.execute({
+							callId: `lock-${randomUUID()}`,
+							name: 'bash',
+							arguments: { description: 'lock check', command },
+							agent: chat,
+							signal: globalThis.AbortSignal.timeout(30_000),
+						}),
+					);
+				const who = await bash('id -un');
+				const memory = await bash(
+					`ls ${mem} >/dev/null 2>&1 && echo MEMORY-READABLE || echo memory-denied`,
+				);
+				record({
+					code: 'lock',
+					account: who.match(/dsh[a-z0-9-]*/)?.[0] ?? who.slice(0, 80),
+					memory: memory.includes('MEMORY-READABLE') ? 'READABLE' : 'denied',
+				});
+			}
 			// 1. 画一张小鯨魚并交出图（换气额度 0，跟 2026-11-28 正式环境一样）。
 			if (want('draw')) await drawWhale('draw');
 			// 实验用：思考深度（这条路线 off 与 low 实测一样，没采用，见 typing-hang-port.md）。

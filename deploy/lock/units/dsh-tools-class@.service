@@ -1,0 +1,55 @@
+# 日记本上锁：每一个连线用 @TOOLS_USER@ 帐号跑一次 broker.py（可见范围「@CLASS@」：跑她的 bash，或替读写档工具试开一个位置）。
+# 这个帐号只打得开自己的工作区（@ROOTS@）；dsh 的家目录（记忆、私讯、人物卡、日记、原文帐本、会话、金钥）
+# 与别的可见范围的工作区，它的权限打不开，这里再用 systemd 整个藏起来，两层都要过。
+# /tmp 是这个可见范围自己的（主机上在 @TMP@），别的可见范围看不到；dsh 照主机上的位置读得到。
+[Unit]
+Description=工具帐号执行代理：@CLASS@（连线 %i）
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+User=@TOOLS_USER@
+Group=@TOOLS_USER@
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+ExecStart=/usr/bin/python3 -I -S @LOCK_DIR@/broker.py --launcher @LAUNCHER@ --home @TOOLS_HOME@ --user @TOOLS_USER@ --roots @ROOTS_COLON@
+WorkingDirectory=/
+UMask=0007
+Slice=@NAME@.slice
+KillMode=control-group
+TimeoutStopSec=5
+# 资源：所有工具帐号加起来受 @NAME@.slice 限制；单一连线另有上限。记忆体真的不够时先杀工具（OOMScoreAdjust），
+# CPU 与磁碟让 dsh 和 Krita 先用（权重 20，预设是 100）。
+MemoryMax=@INSTANCE_MEMORY_MAX_MB@M
+MemorySwapMax=0
+OOMScoreAdjust=800
+# 她的指令吃太多记忆体被停掉时，只停那个指令（结束码 137），执行代理照样把结果交回去；不要整个单元一起停掉
+# （那样 DSH 会以为沙盒坏了）。
+OOMPolicy=continue
+CPUWeight=20
+IOWeight=20
+Nice=5
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=false
+BindPaths=@TMP@:/tmp
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=@ROOTS@ @TOOLS_HOME@ @TMP@
+InaccessiblePaths=@PRIVATE_PATHS@
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressAllow=localhost
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 fc00::/7 fe80::/10

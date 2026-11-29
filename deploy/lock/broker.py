@@ -1,11 +1,13 @@
-"""日记本上锁：dsh-tools 帐号这一端的执行代理。
+"""日记本上锁：工具帐号这一端的执行代理。
 
-systemd 的 dsh-tools.socket（Accept=yes）每来一个连线就用 dsh-tools 帐号开一个本程式，连线在 fd 0。
-只有 dsh 帐号连得进来（socket 0660 root:dsh）。两种请求：
+每个可见范围一个帐号、一个 socket（群聊 dsh-tools、主人私讯 dsh-tools-owner）：systemd 的 dsh-tools-<名字>.socket
+（Accept=yes）每来一个连线就用那个帐号开一个本程式，连线在 fd 0。只有 dsh 帐号连得进来（socket 0660 root:dsh）。
+这个帐号的 /tmp 是 systemd 绑进来的 /var/lib/dsh-tools-tmp/<名字>（每个可见范围各一个）。两种请求：
 
 - exec：dsh 那一端（run.py）把要跑的指令、工作目录、环境变数和它自己的 stdin/stdout/stderr（还有 workflow 用的
-  控制管线）用 SCM_RIGHTS 交过来；这里用 dsh-tools 的权限、在 DSH 原本的 Landlock 写入限制底下 exec 它，
+  控制管线）用 SCM_RIGHTS 交过来；这里用这个帐号的权限、在 DSH 原本的 Landlock 写入限制底下 exec 它，
   等它结束把结束码回传。连线断了（dsh 那一端被杀）就把整组程序杀掉。
+  可写的目录只收这个帐号自己的工作区（--roots）；环境变数只收白名单；fd 只收管线、socket、终端机与只写的一般档。
 - open：读写档工具要读写某个位置之前，先请这个帐号开一次，回传开到的是哪个档（装置号、inode、真实路径）；
   开不了就回错误码。dsh 只读写这个帐号开得了的档。
 
@@ -15,6 +17,7 @@ systemd 的 dsh-tools.socket（Accept=yes）每来一个连线就用 dsh-tools �
 import errno
 import json
 import os
+import posixpath
 import re
 import select
 import signal
@@ -36,9 +39,15 @@ FORWARD_SIGNALS = {getattr(signal, name) for name in ("SIGHUP", "SIGINT", "SIGQU
                    if hasattr(signal, name)}
 MODES = {"read-only", "workspace-write"}
 NEEDS = {"read", "dir", "create", "write", "lstat"}
-# 环境变数：看起来像金钥的名字一律不往下传（dsh 那一端本来就清过一次，这里再挡一次）。
-SECRET_NAME = re.compile(r"TOKEN|SECRET|PASSW|API_?KEY|CREDENTIAL|COOKIE|DOPPLER|AUTH|PRIVATE", re.I)
-DROP_NAMES = {"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "NODE_OPTIONS", "PYTHONSTARTUP", "BASH_ENV", "ENV"}
+# 环境变数只收白名单（run.py 那一端先挡一次，这里再挡一次）：不在名单上的一律不往下传
+# （像 DSH_ACCESS_URL 这种名字看不出是机密的也挡得住）。HOME、USER、LOGNAME、TMPDIR 由这里设。
+ENV_NAMES = {"PATH", "LANG", "LANGUAGE", "TERM", "COLORTERM", "TZ", "COLUMNS", "LINES", "NO_COLOR", "FORCE_COLOR",
+             "CLICOLOR", "CLICOLOR_FORCE", "PAGER", "GIT_PAGER", "MANPAGER", "EDITOR", "VISUAL", "SHELL",
+             "PYTHONIOENCODING", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "DEBIAN_FRONTEND",
+             "GIT_TERMINAL_PROMPT", "PWD", "OLDPWD", "SHLVL"}
+ENV_PATTERN = re.compile(r"LC_[A-Z]+")
+# fd 只收 0～9（stdin/stdout/stderr 与 workflow 的控制管线）。
+MAX_TARGET = 9
 O_PATH = getattr(os, "O_PATH", 0o10000000)
 
 
@@ -53,11 +62,30 @@ def filter_env(env, home, user):
             raise Refused("env")
         if not key or "=" in key or "\0" in key or "\0" in value:
             raise Refused("env")
-        if key in DROP_NAMES or SECRET_NAME.search(key):
-            continue
-        out[key] = value
-    out.update({"HOME": home, "USER": user, "LOGNAME": user})
+        if key in ENV_NAMES or ENV_PATTERN.fullmatch(key):
+            out[key] = value
+    out.update({"HOME": home, "USER": user, "LOGNAME": user, "TMPDIR": "/tmp"})
     return out
+
+
+def fd_allowed(fd, target):
+    """管线、socket、终端机（含 /dev/null）可以；一般档只有 stdout/stderr、而且只写不读的才可以；其他（资料夹……）不行。"""
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        return False
+    if target < 0 or target > MAX_TARGET:
+        return False
+    mode = info.st_mode
+    if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) or stat.S_ISCHR(mode):
+        return True
+    if stat.S_ISREG(mode) and target in (1, 2) and fcntl is not None:
+        return fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY
+    return False
+
+
+def inside(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
 
 
 def landlock_grants(mode, root):
@@ -68,7 +96,7 @@ def landlock_grants(mode, root):
     return grants
 
 
-def check_exec(req):
+def check_exec(req, roots):
     argv = req.get("argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and "\0" not in a for a in argv):
         raise Refused("argv")
@@ -79,11 +107,15 @@ def check_exec(req):
     if mode not in MODES:
         raise Refused("mode")
     root = req.get("root")
-    if mode == "workspace-write" and (not isinstance(root, str) or not root.startswith("/") or "\0" in root):
-        raise Refused("root")
+    if mode == "workspace-write":
+        if not isinstance(root, str) or not root.startswith("/") or "\0" in root or posixpath.normpath(root) != root:
+            raise Refused("root")
+        # 第 1 轮审查 High 1：只能写这个帐号自己的工作区（例如群聊的执行代理不接受写私讯工作区的请求）。
+        if not any(inside(root, allowed) for allowed in roots):
+            raise Refused("root is not this account's workspace")
     targets = req.get("fds")
     if (not isinstance(targets, list) or len(targets) > MAX_FDS or len(set(targets)) != len(targets)
-            or not all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < 1024 for t in targets)):
+            or not all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t <= MAX_TARGET for t in targets)):
         raise Refused("fds")
     env = req.get("env")
     if not isinstance(env, dict):
@@ -239,7 +271,13 @@ def supervise(conn, pid):
         os.close(pidfd)
 
 
-def serve(conn, launcher, home, user):
+def check_fds(fds, targets):
+    for fd, target in zip(fds, targets):
+        if not fd_allowed(fd, target):
+            raise Refused("fd type")
+
+
+def serve(conn, launcher, home, user, roots):
     try:
         req, fds = read_request(conn)
     except (Refused, ValueError, OSError) as error:
@@ -257,9 +295,10 @@ def serve(conn, launcher, home, user):
             return 0
         if op != "exec":
             raise Refused("op")
-        argv, cwd, mode, root, targets, env = check_exec(req)
+        argv, cwd, mode, root, targets, env = check_exec(req, roots)
         if len(fds) != len(targets):
             raise Refused("fds")
+        check_fds(fds, targets)
         pid = spawn(argv, cwd, mode, root, targets, fds, filter_env(env, home, user), launcher)
     except Refused as error:
         for fd in fds:
@@ -284,7 +323,7 @@ def serve(conn, launcher, home, user):
 
 
 def main(argv):
-    opts = {"--launcher": None, "--home": None, "--user": None}
+    opts = {"--launcher": None, "--home": None, "--user": None, "--roots": None}
     it = iter(argv)
     for key in it:
         if key not in opts:
@@ -292,7 +331,11 @@ def main(argv):
             return 2
         opts[key] = next(it, None)
     if not all(opts.values()):
-        print("dsh-tools broker: --launcher, --home, --user are required", file=sys.stderr)
+        print("dsh-tools broker: --launcher, --home, --user, --roots are required", file=sys.stderr)
+        return 2
+    roots = [r for r in opts["--roots"].split(":") if r]
+    if not roots or not all(r.startswith("/") and r != "/" and posixpath.normpath(r) == r for r in roots):
+        print("dsh-tools broker: --roots must be absolute directories", file=sys.stderr)
         return 2
     # 连线在 fd 0；复制一份来用，把 stdin／stdout 换成 /dev/null，免得子程序意外拿到它。
     null = os.open(os.devnull, os.O_RDWR)
@@ -302,7 +345,7 @@ def main(argv):
     os.close(null)
     conn = socket.socket(fileno=dup)
     try:
-        return serve(conn, opts["--launcher"], opts["--home"], opts["--user"])
+        return serve(conn, opts["--launcher"], opts["--home"], opts["--user"], roots)
     finally:
         conn.close()
 

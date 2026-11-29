@@ -6,11 +6,9 @@ import {
 	existsSync,
 	readFileSync,
 	readdirSync,
-	realpathSync,
-	statSync,
 	writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { gifToolkit } from './gif-tools.mjs';
 
 const MAX_FILE = 8 * 1024 * 1024;
@@ -40,31 +38,24 @@ export function memePath(roots, path) {
 	throw new Error('找不到这个图：' + path);
 }
 
-// 附件不经过文字的机密遮蔽，所以在这里把关：只收工作目录（/srv/dsh）底下的档案，
-// 链接不能跳出去；像金钥的档名一律不收；文字档内容里有机密也不收。
+// 附件不经过文字的机密遮蔽，所以在这里把关：只收工作目录底下的档案（依会话的可见范围：群聊只收群聊工作区，
+// 主人私讯整个 /srv/dsh），链接不能跳出去；像金钥的档名一律不收；文字档内容里有机密也不收。
+// 日记本上锁第 1 轮审查 High 2：档只开一次，核对的是开到的那个档、送出去的也是从那个开好的档读出来的
+// （检查完到送出之间档名被换成捷径或别的档，也送不出别的东西）；FIFO 之类的特殊档不会卡住、直接不收。
+// roots 可以是阵列，或每次呼叫时才决定的函式（依这次是哪个会话）。
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { readInside, workspaceRoots } from './gif-tools.mjs';
+
 export function attachmentReader(roots, redact) {
-	const allowed = [roots].flat();
+	const allowed = () => [typeof roots === 'function' ? roots() : roots].flat();
 	return (path) => {
-		const real = realpathSync(String(path));
-		if (
-			!allowed.some((root) => {
-				try {
-					return real.startsWith(realpathSync(root) + sep);
-				} catch {
-					return false;
-				}
-			})
-		)
-			throw new Error('附件只能是工作目录里的档案：' + path);
+		const { real, data } = readInside(String(path), allowed(), MAX_FILE);
 		if (
 			/^\.env|credential|secret|id_[a-z0-9]+$|\.(pem|key)$/i.test(
 				basename(real),
 			)
 		)
 			throw new Error('这种档案不能传：' + basename(real));
-		if (statSync(real).size > MAX_FILE)
-			throw new Error('档案超过 8 MB：' + basename(real));
-		const data = readFileSync(real);
 		const head = data.subarray(0, 8192);
 		if (!head.includes(0)) {
 			const text = data.toString('utf8');
@@ -1368,16 +1359,19 @@ function setPresence(runtime, { status, activity }) {
 }
 
 export function discordTools(runtime, localize, redact = (text) => text) {
-	// 工作目录，加上表情插件的资料夹（meme_render 做好的梗图在 renders/）
-	// 与 dsh-meme 的图库（「我的收藏」等在 meme-packs，内建图库在插件包里）。
+	// 工作目录（依这次是哪个会话：群聊只有群聊工作区，主人私讯整个 /srv/dsh），加上表情插件的资料夹
+	// （meme_render 做好的梗图在 renders/）与 dsh-meme 的图库（「我的收藏」等在 meme-packs，内建图库在插件包里）。
 	const dshHome = dirname(runtime.root);
 	const memeRoots = [
 		join(dshHome, 'meme-packs'),
 		join(dshHome, 'profiles', 'web', 'node_modules', 'dsh-meme', 'memes'),
 	];
+	// 这一次工具执行是哪个会话（附件、问大小姐的格子图都照它的可见范围）。
+	const execScope = new AsyncLocalStorage();
+	const currentAgent = () => execScope.getStore()?.agent;
 	const read = attachmentReader(
-		[
-			dirname(runtime.groupRoot),
+		() => [
+			...workspaceRoots(runtime, currentAgent()).roots,
 			join(dshHome, 'nekowhale-stickers'),
 			...memeRoots,
 		],
@@ -1385,8 +1379,13 @@ export function discordTools(runtime, localize, redact = (text) => text) {
 	);
 	const attachment = (path) =>
 		read(isAbsolute(String(path)) ? path : memePath(memeRoots, path));
-	const gifs = gifToolkit(runtime);
-	return DEFINITIONS.map((definition) => ({
+	const gifs = gifToolkit(runtime, { agent: currentAgent });
+	const withExec = (tool) => ({
+		...tool,
+		execute: (args, exec) =>
+			execScope.run(exec ?? {}, () => tool.execute(args, exec)),
+	});
+	const tools = DEFINITIONS.map((definition) => ({
 		name: definition.name,
 		description: definition.description,
 		parameters: definition.parameters,
@@ -1480,4 +1479,5 @@ export function discordTools(runtime, localize, redact = (text) => text) {
 			}
 		},
 	}));
+	return tools.map(withExec);
 }

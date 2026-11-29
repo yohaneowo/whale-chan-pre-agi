@@ -1,10 +1,13 @@
-# 日记本上锁：她的 bash 现在不在 dsh.service 里跑了，另外给一个上限，挤不到 dsh 与 Krita。
+# 日记本上锁：她的 bash 现在不在 dsh.service 里跑了，所有工具帐号加起来另外给一个上限，挤不到 dsh 与 Krita。
+# 数字由 render_units.py budget 照这台机器的记忆体与 CPU 算（整台 2 GiB 时约 300M）；不用 swap（换页会拖慢整台）。
 [Unit]
-Description=dsh-tools 执行代理的资源上限
+Description=工具帐号（日记本上锁）的资源上限
 
 [Slice]
-MemoryHigh=640M
-MemoryMax=800M
-MemorySwapMax=512M
-TasksMax=256
-CPUQuota=100%
+MemoryHigh=@MEMORY_HIGH_MB@M
+MemoryMax=@MEMORY_MAX_MB@M
+MemorySwapMax=0
+TasksMax=@TASKS_MAX@
+CPUQuota=@CPU_QUOTA@
+CPUWeight=20
+IOWeight=20
