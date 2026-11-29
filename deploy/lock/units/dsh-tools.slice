@@ -1,0 +1,10 @@
+# 日记本上锁：她的 bash 现在不在 dsh.service 里跑了，另外给一个上限，挤不到 dsh 与 Krita。
+[Unit]
+Description=dsh-tools 执行代理的资源上限
+
+[Slice]
+MemoryHigh=640M
+MemoryMax=800M
+MemorySwapMax=512M
+TasksMax=256
+CPUQuota=100%

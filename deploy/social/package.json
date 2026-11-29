@@ -7,7 +7,8 @@
 	"exports": {
 		".": "./index.mjs",
 		"./bridge": "./bridge.mjs",
-		"./compaction": "./compaction.mjs"
+		"./compaction": "./compaction.mjs",
+		"./tools-lock": "./tools-lock.mjs"
 	},
 	"dependencies": {
 		"dsh-fish-memory": "file:/opt/dsh/vendor/fish-1.3.7"

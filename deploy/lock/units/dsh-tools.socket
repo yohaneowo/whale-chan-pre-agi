@@ -1,0 +1,17 @@
+# 日记本上锁：dsh-tools 执行代理的入口。只有 dsh 帐号（与 root）连得进来。
+[Unit]
+Description=dsh-tools 执行代理（日记本上锁）
+
+[Socket]
+ListenStream=@SOCKET@
+SocketUser=root
+SocketGroup=@HOST_GROUP@
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=64
+# 读写档工具每次都会连一次；不要因为一时连太多就把入口关掉（关掉的话所有工具都会失败，直到重启）。
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target

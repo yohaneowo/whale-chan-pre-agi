@@ -364,12 +364,13 @@ NEW_RELATED = r'''	// 这一轮在哪里说话（服务器、频道、是不是�
 				}
 			const entry = this.recallVerdicts.get(source.messageId);
 			if (entry) entry.verdict = verdict;
-			this.ctx.logger?.info?.(
+			// 正式宿主上 logger.info 不会进 journal；这一行只有编号与判断，没有内文。
+			process.stdout.write(
 				`回忆守门员 #${source.messageId}：` +
 					(verdict.error
 						? `没判出来（${verdict.error}），不自动带旧事`
 						: `${verdict.recall ? '要翻' : '不翻'}${verdict.explicit ? '（明确在问）' : ''}`) +
-					`，${Date.now() - started} ms`,
+					`，${Date.now() - started} ms\n`,
 			);
 		})();
 		this.recallVerdicts.set(source.messageId, { task, verdict: undefined });
