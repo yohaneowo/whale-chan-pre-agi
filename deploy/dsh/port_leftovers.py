@@ -84,8 +84,10 @@ KRITA = [
     ("\t\t\t\t\t\tif (!validPng(data))\n\t\t\t\t\t\t\treturn refusal('輸出不是可交付的 PNG，或超過 8 MB。');\n",
      "\t\t\t\t\t\tif (!validPng(data))\n\t\t\t\t\t\t\treturn refusal('輸出不是可交付的 PNG，或超過 8 MB。');\n"
      "\t\t\t\t\t\t// #86 第 5 条：这则请求目前画到的版本（期限到还没交付时，画室把它当成目前最好的版本交出去）。\n"
-     "\t\t\t\t\t\t// 第 1 轮审查：带上时间（画室只交这次开始画以后的）；之后又动过画布标成旧稿、贴进群过标成贴过。\n"
-     "\t\t\t\t\t\tturn.latest = { job: result.job, revision: result.revision, data, at: Date.now() };\n"),
+     "\t\t\t\t\t\t// 第 1 轮审查：带上时间（画室只交这次开始画以后的）；之后又动过画布标成旧稿、贴进群过标成贴过\n"
+     "\t\t\t\t\t\t// （同一件作品同一个版本再看一次，还是贴过的那一版）。\n"
+     "\t\t\t\t\t\tconst samePosted = turn.latest?.posted === true && turn.latest.job === result.job && turn.latest.revision === result.revision;\n"
+     "\t\t\t\t\t\tturn.latest = { job: result.job, revision: result.revision, data, at: Date.now(), ...(samePosted ? { posted: true } : {}) };\n"),
     ("\t\t\t\t\tfor (const work of [result.data?.job, result.job, args.job])\n",
      "\t\t\t\t\t// #86 第 5 条（第 1 轮审查）：记下的版本之后又动过画布（不是只看、只交），那一版就是旧稿，期限到不拿它交。\n"
      "\t\t\t\t\tif (turn.latest && !['preview', 'deliver', 'recent', 'brushes', 'inspect'].includes(args.action))\n"
