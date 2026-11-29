@@ -47,6 +47,85 @@ export function progressPost(
 	return true;
 }
 
+// ---- 这则请求画过的版本（#86 第 5 条，第 2 轮审查） ----
+// krita-tools 每次拿到 PNG（预览或交付）都记下来，画室期限到还没交付时交「目前的版本」（Studio.bestSoFar）。
+// turn 是 krita-tools 那则请求的交付纪录。第 2 轮审查：以前只记最后看的那一版，A 已贴→看 B→再看 A 就忘了
+// A 贴过（期限到又贴一次）；重看旧作品也拿到新的时间，被当成这次画的交出去。现在照作品和版本记：
+//   - 第一次看到的时间（之后重看不变）、贴进群过没有（posted）；
+//   - 这一轮可以交的：这则请求开过或动过的作品，而且最后看到那版以后没再动过（不然就是旧稿 stale）。
+//     不知道动的是哪件作品：全部当旧稿，要重看一次才又算现在的。
+export const KRITA_VIEW_ACTIONS = new Set([
+	'preview',
+	'deliver',
+	'recent',
+	'brushes',
+	'inspect',
+]);
+const versionKey = (job, revision) => `${job}\n${revision}`;
+const versionState = (turn) => {
+	turn.versions ??= new Map();
+	turn.drawn ??= new Set();
+	turn.changes ??= new Map();
+	turn.changeEpoch ??= 0;
+	return turn;
+};
+const changeMark = (turn, job) =>
+	`${turn.changes.get(job) ?? 0}:${turn.changeEpoch}`;
+
+// Krita 做成一个动作以后叫一次（job：这个动作开的或动的作品，不知道就 undefined）。
+export function noteKritaAction(turn, action, job) {
+	if (!turn || KRITA_VIEW_ACTIONS.has(action)) return;
+	versionState(turn);
+	if (typeof job === 'string' && job) {
+		turn.drawn.add(job);
+		turn.changes.set(job, (turn.changes.get(job) ?? 0) + 1);
+	} else turn.changeEpoch++;
+}
+
+// 拿到一张 PNG（预览或交付）：记下这件作品这个版本；第一次看到的时间不会因为重看而变。
+export function noteKritaVersion(
+	turn,
+	{ job, revision, data },
+	now = Date.now(),
+) {
+	if (!turn) return;
+	versionState(turn);
+	const key = versionKey(job, revision);
+	let row = turn.versions.get(key);
+	if (!row) {
+		row = { job, revision, at: now };
+		turn.versions.set(key, row);
+		if (turn.versions.size > 64)
+			turn.versions.delete(turn.versions.keys().next().value);
+	}
+	// 这次看到的就是画布现在的样子（之后再动过才变旧稿）。
+	row.mark = changeMark(turn, job);
+	turn.latest = { job, revision, data };
+}
+
+// 这一版贴进群了（中途的进度）：期限到时画室不再贴同一张。
+export function noteKritaPosted(turn, job, revision) {
+	const row = turn?.versions?.get(versionKey(job, revision));
+	if (row) row.posted = true;
+}
+
+// 目前画到的版本（{ job, revision, data, at, posted, stale }）；没有就是 undefined。
+export function kritaVersion(turn) {
+	const latest = turn?.latest;
+	if (!latest) return undefined;
+	versionState(turn);
+	const row = turn.versions.get(versionKey(latest.job, latest.revision));
+	return {
+		...latest,
+		at: row?.at,
+		posted: row?.posted === true,
+		stale:
+			!row ||
+			!turn.drawn.has(latest.job) ||
+			row.mark !== changeMark(turn, latest.job),
+	};
+}
+
 export const STUDIO_TEXT = Object.freeze({
 	started: '好，我去畫',
 	queued: '前面還有一張，畫完就畫你的',

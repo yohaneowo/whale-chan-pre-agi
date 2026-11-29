@@ -523,8 +523,20 @@ case "$name" in
              fi
              # 每次重启 dsh.service 换一个启动识别（InvocationID）。
              if [ "$*" = "restart dsh.service" ]; then echo $(( $(cat "$FAKE/inv" 2>/dev/null || echo 0) + 1 )) > "$FAKE/inv"; fi
-             if [ "$*" = "show -p InvocationID --value dsh.service" ]; then echo "inv$(cat "$FAKE/inv" 2>/dev/null || echo 0)"; fi ;;
+             # DSH_FLAP_AT=N：第 N 次读启动识别之前 dsh 刚好又重启了一次（上一次读到的已经过时）。
+             if [ "$*" = "show -p InvocationID --value dsh.service" ]; then
+               reads=$(( $(cat "$FAKE/reads" 2>/dev/null || echo 0) + 1 )); echo $reads > "$FAKE/reads"
+               if [ -n "${DSH_FLAP_AT:-}" ] && [ "$reads" = "$DSH_FLAP_AT" ]; then
+                 echo $(( $(cat "$FAKE/inv" 2>/dev/null || echo 0) + 1 )) > "$FAKE/inv"; touch "$FAKE/flapped"
+               fi
+               echo "inv$(cat "$FAKE/inv" 2>/dev/null || echo 0)"
+             fi ;;
   journalctl) case "${DSH_LOCKED:-1}" in
+                # 读到启动识别以后又重启：旧的那次印过「上锁就绪」，新的这次还没印（还在起来）。
+                flap) want="inv$(cat "$FAKE/inv" 2>/dev/null || echo 0)"
+                      if [ ! -e "$FAKE/flapped" ] || ! echo "$*" | grep -q -- "_SYSTEMD_INVOCATION_ID=$want"; then
+                        echo "[tools-lock] 上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有"
+                      fi ;;
                 # 同一秒内上一次启动印的「上锁就绪」：照时间（--since）查得到，照这次的启动识别查不到。
                 stale) case "$*" in
                          *_SYSTEMD_INVOCATION_ID=*) echo "[tools-lock] 已上锁：工作区 group、owner，子程序改道 有，模式夹住 有" ;;
@@ -659,6 +671,19 @@ class Round1Deploy(unittest.TestCase):
         self.assertNotEqual(out.returncode, 0, out.stdout)
         self.assertEqual(os.readlink(self.root / "current"), "releases/old")
         self.assertIn("_SYSTEMD_INVOCATION_ID=inv1", self.log())
+
+    def test_switch_rechecks_the_start_after_ready(self):
+        # 第 2 轮审查：读到这次的启动识别、它也印了「上锁就绪」，可是紧接着 dsh 又重启了（新的那次还没就绪）：
+        # 不能拿上一次的就绪替新的这次放行，要切回旧的。第 1 次读是重启前，第 2 次是重启后，第 3 次之前又重启。
+        (self.root / "releases/new").mkdir()
+        out = self.deploy("switch", DSH_LOCKED="flap", DSH_FLAP_AT="3")
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(os.readlink(self.root / "current"), "releases/old")
+
+    def test_check_rechecks_the_start_after_ready(self):
+        # 第 2 轮审查：check 读到启动识别以后 dsh 又重启了：不能算就绪。
+        out = self.deploy("check", DSH_LOCKED="flap", DSH_FLAP_AT="2", GUARD_LOG=os.devnull)
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
 
     def test_check_only_trusts_this_start(self):
         out = self.deploy("check", DSH_LOCKED="stale", GUARD_LOG=os.devnull)

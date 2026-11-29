@@ -738,30 +738,38 @@ export function foldSocialReply(events, promptSeq) {
 
 // ---- 工具已经回过，最后那段是不是重复（#86 第 4 条，第 1 轮审查） ----
 // 以前只要工具（discord_send_message、Krita、问大小姐）在这个频道回过这则，桥接就略过她最后那段文字；
-// 工具只是贴了附件、或去问大小姐的时候，她真正的结论就被吞掉了。现在只略过「工具已经说过的」：
-// 去掉空白、标点、符号、@ 与自订表情以后，最后那段整段包含在工具送过的某一则里，或它的字（两两一组）
-// 九成以上都在工具送过的字里。没有字（只剩标点表情）也算重复。工具没送过字：不算重复。
-const plainText = (text) =>
-	String(text ?? '')
-		.normalize('NFKC')
-		.toLowerCase()
-		.replace(/<a?:\w+:\d+>|<[@#][!&]?\d+>/gu, '')
-		.replace(/[\p{P}\p{S}\p{Z}\s]/gu, '');
-const pairs = (text) => {
-	const chars = [...text];
-	if (chars.length < 2) return chars;
-	return chars.slice(1).map((char, index) => chars[index] + char);
+// 工具只是贴了附件、或去问大小姐的时候，她真正的结论就被吞掉了。现在只略过「工具已经说过的」。
+// 第 2 轮审查：以前去掉所有标点符号以后比「整段包含」或「九成的字两两一组都在」，「下午 3 點→5 點」
+// 「+100→-100」都被当成重复吞掉。现在只有确定全文等价才算：全形半形、大小写照 NFKC 统一，只忽略空白、
+// @ 与自订表情、千分位的逗号、跟数字不相邻的标点与表情符号；数字旁边的正负号、小数点、冒号、百分比等照留。
+// 剩下的要跟工具送过的某一则一模一样才算重复。没有字（只剩标点表情）也算重复。工具没送过字：不算重复。
+const NUMERIC_MARK =
+	/[+\-\u2212\u00b1.,:/%=<>\u00d7\u00f7^*~#$\u20ac\u00a3\u00a5]/u;
+const plainText = (text) => {
+	const chars = [
+		...String(text ?? '')
+			.normalize('NFKC')
+			.toLowerCase()
+			.replace(/<a?:\w+:\d+>|<[@#][!&]?\d+>/gu, '')
+			.replace(/(?<=\d),(?=\d{3}(?!\d))/gu, '')
+			.replace(/[\p{Z}\s\p{Cf}\ufe0e\ufe0f]/gu, ''),
+	];
+	return chars
+		.filter(
+			(char, index) =>
+				!/[\p{P}\p{S}]/u.test(char) ||
+				(NUMERIC_MARK.test(char) &&
+					(/\d/u.test(chars[index - 1] ?? '') ||
+						/\d/u.test(chars[index + 1] ?? ''))),
+		)
+		.join('');
 };
 export function repeatsToolText(text, sent) {
 	const earlier = (Array.isArray(sent) ? sent : []).map(plainText);
 	if (!earlier.length) return false;
 	const mine = plainText(text);
 	if (!mine) return true;
-	if (earlier.some((row) => row && row.includes(mine))) return true;
-	const known = new Set(earlier.flatMap(pairs));
-	const own = pairs(mine);
-	if (own.length < 4) return false;
-	return own.filter((pair) => known.has(pair)).length / own.length >= 0.9;
+	return earlier.some((row) => row === mine);
 }
 
 // ---- 送答前核对的 Discord 查询（#86 第 3 条） ----

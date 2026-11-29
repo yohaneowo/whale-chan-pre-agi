@@ -4,16 +4,18 @@
 1. 仓库里跟现行 release 一字不差的模组（sha256 核对审过的基准），整个换成这一版：
    studio、recall-rules、gif-tools、tools-lock、tools-lock-core、turn-guard、privacy-gate；
 2. 只在 release 才有（或 release 改过）的档，只换这次需要的接点（每个接点都要刚好出现一次）：
-   - dsh-social-runtime/krita-tools.mjs：预览只给画室自己看、画很久才贴一张进度（第 1 条）；记下目前画到的版本
-     （带时间、贴过标成贴过、之后又画过标成旧稿）、工具结果附「画室时间」（第 5 条）；
+   - dsh-social-runtime/krita-tools.mjs：预览只给画室自己看、画很久才贴一张进度（第 1 条）；照作品和版本记下画到的版本
+     （第一次看到的时间、贴过没有、这一轮可以交的；studio.mjs 的 noteKrita*）、工具结果附「画室时间」（第 5 条）；
    - dsh-social-runtime/bridge.mjs：画室拿得到目前画到的版本（第 5 条）；转出 coalescedRequest、repeatsToolText、
      readInside 给桥接用；
-   - dsh-social-runtime/discord-tools.mjs：问大小姐只转交绑在这次发问上的回答（讨论串或挂回覆，核对来源；第 7 条）；
+   - dsh-social-runtime/discord-tools.mjs：问大小姐只能在现在这个频道问、只转交绑在这次发问上的回答（挂回覆，或紧接着
+     发问、中间没人插话；第 7 条，第 2 轮审查：不跨频道、不开讨论串），额度发问前同步预留、同时只等一个；
      群聊列频道照当次 REST 的权限只列这里看得到的（第 8 条）；在这个频道发过讯息就告诉她这则就是回覆（第 4 条）；
    - dsh-plugin-discord/lib/gateway-scopes.mjs：送答核对同样的查询只问一次、限流等得及就等、期限 5 秒（第 3 条）；
    - dsh-plugin-discord/lib/index.js：最后那段跟工具送过的字重复才略过、记帐记下工具送出的字（第 4 条）；
      附件只开一次、照开好的档读（第 9 条）；
-   - dsh-plugin-discord/lib/natural-participation.mjs：recordToolMessage 记下内容、toolTexts／droppedText（第 4 条）。
+   - dsh-plugin-discord/lib/natural-participation.mjs：recordToolMessage 记下内容、toolTexts／droppedText（第 4 条）；
+   - dsh-social-presets/cordis.patch.yml（人设）：问大小姐那句改成只能在现在这个频道问（第 7 条，第 2 轮审查）。
 任何一个接点对不上就整个停下，一个档都不写。
 
 用法：
@@ -34,6 +36,7 @@ from pathlib import Path
 ROOT = Path("/opt/dsh/heartbeat-trust-db2df")
 SOCIAL = "web/node_modules/dsh-social-runtime"
 PLUGIN = "web/node_modules/dsh-plugin-discord/lib"
+PRESETS = "web/node_modules/dsh-social-presets/cordis.patch.yml"
 
 # 整个换掉的档：现行 release 的要跟审过的基准（a1a4083 的 deploy/social）一字不差。
 REPLACED = {
@@ -62,7 +65,8 @@ KRITA_PREVIEW_HIDDEN = """\t\t\t\t\t\t// #86 第 1 条：预览平常只给画�
 """
 KRITA = [
     ("import { postMessage } from './discord-tools.mjs';\n",
-     "import { postMessage } from './discord-tools.mjs';\nimport { progressPost } from './studio.mjs';\n"),
+     "import { postMessage } from './discord-tools.mjs';\n"
+     "import { kritaVersion, noteKritaAction, noteKritaPosted, noteKritaVersion, progressPost } from './studio.mjs';\n"),
     ("\t\t\tredraws: new Set(),\n\t\t\tworks: new Set(),\n\t\t};",
      "\t\t\tredraws: new Set(),\n\t\t\tworks: new Set(),\n\t\t\t// #86 第 1 条：这则请求第一次用 Krita 的时间（画多久才贴进度）。\n\t\t\tstartedAt: Date.now(),\n\t\t};"),
     ("每批成功會存為可編輯版本。preview 發的是預覽，deliver 才交付 PNG。",
@@ -84,20 +88,18 @@ KRITA = [
     ("\t\t\t\t\t\tif (!validPng(data))\n\t\t\t\t\t\t\treturn refusal('輸出不是可交付的 PNG，或超過 8 MB。');\n",
      "\t\t\t\t\t\tif (!validPng(data))\n\t\t\t\t\t\t\treturn refusal('輸出不是可交付的 PNG，或超過 8 MB。');\n"
      "\t\t\t\t\t\t// #86 第 5 条：这则请求目前画到的版本（期限到还没交付时，画室把它当成目前最好的版本交出去）。\n"
-     "\t\t\t\t\t\t// 第 1 轮审查：带上时间（画室只交这次开始画以后的）；之后又动过画布标成旧稿、贴进群过标成贴过\n"
-     "\t\t\t\t\t\t// （同一件作品同一个版本再看一次，还是贴过的那一版）。\n"
-     "\t\t\t\t\t\tconst samePosted = turn.latest?.posted === true && turn.latest.job === result.job && turn.latest.revision === result.revision;\n"
-     "\t\t\t\t\t\tturn.latest = { job: result.job, revision: result.revision, data, at: Date.now(), ...(samePosted ? { posted: true } : {}) };\n"),
+     "\t\t\t\t\t\t// 第 2 轮审查：照作品和版本记（studio.mjs 的 noteKritaVersion）：第一次看到的时间、贴过没有；\n"
+     "\t\t\t\t\t\t// A 贴过→看 B→再看 A 还记得，重看旧作品不会拿到新的时间。\n"
+     "\t\t\t\t\t\tnoteKritaVersion(turn, { job: result.job, revision: result.revision, data });\n"),
     ("\t\t\t\t\tfor (const work of [result.data?.job, result.job, args.job])\n",
-     "\t\t\t\t\t// #86 第 5 条（第 1 轮审查）：记下的版本之后又动过画布（不是只看、只交），那一版就是旧稿，期限到不拿它交。\n"
-     "\t\t\t\t\tif (turn.latest && !['preview', 'deliver', 'recent', 'brushes', 'inspect'].includes(args.action))\n"
-     "\t\t\t\t\t\tturn.latest.stale = true;\n"
+     "\t\t\t\t\t// #86 第 5 条：开过或动过画布（不是只看、只交）：记下这一轮画过这件作品，之前看的那版变旧稿\n"
+     "\t\t\t\t\t// （第 2 轮审查：照作品记；这一轮没开过、没动过的旧作品不算这一轮可以交的）。\n"
+     "\t\t\t\t\tnoteKritaAction(turn, args.action, result.data?.job ?? result.job ?? args.job);\n"
      "\t\t\t\t\tfor (const work of [result.data?.job, result.job, args.job])\n"),
     ("\t\t\t\t\t\tif (preview) turn.previewsSent = (turn.previewsSent ?? 0) + 1;\n",
      "\t\t\t\t\t\tif (preview) turn.previewsSent = (turn.previewsSent ?? 0) + 1;\n"
-     "\t\t\t\t\t\t// #86 第 5 条（第 1 轮审查）：这一版已经贴进群了（中途的进度）：期限到时画室不再贴同一张。\n"
-     "\t\t\t\t\t\tif (preview && turn.latest?.job === result.job && turn.latest.revision === result.revision)\n"
-     "\t\t\t\t\t\t\tturn.latest.posted = true;\n"),
+     "\t\t\t\t\t\t// #86 第 5 条：这一版已经贴进群了（中途的进度）：期限到时画室不再贴同一张（第 2 轮审查：照作品和版本记）。\n"
+     "\t\t\t\t\t\tif (preview) noteKritaPosted(turn, result.job, result.revision);\n"),
     ("\t\t\t\t\t\tif (\n\t\t\t\t\t\t\tsignal?.aborted ||\n\t\t\t\t\t\t\t!runtime.discordRest ||\n",
      KRITA_PREVIEW_HIDDEN + "\t\t\t\t\t\tif (\n\t\t\t\t\t\t\tsignal?.aborted ||\n\t\t\t\t\t\t\t!runtime.discordRest ||\n"),
     ("已保留可續改的 .kra，無需讀檔或再傳。${notes}`,\n",
@@ -106,10 +108,11 @@ KRITA = [
      "\t\t\t\t\treturn { ok: true, message: JSON.stringify(result.data) + budget() };\n"),
 ]
 KRITA_TAIL = """
-// 画室用（#86 第 5 条）：这则请求目前画到的版本（Krita 最后一次预览或交付的 PNG）。
+// 画室用（#86 第 5 条）：这则请求目前画到的版本（Krita 最后一次预览或交付的 PNG），
+// 带着第一次看到的时间、贴过没有、是不是这一轮可以交的（第 2 轮审查：studio.mjs 的 kritaVersion）。
 export function kritaLatest(runtime, messageId) {
 \tconst turn = deliveries.get(runtime)?.get(String(messageId));
-\treturn turn?.latest ? { ...turn.latest } : undefined;
+\treturn turn ? kritaVersion(turn) : undefined;
 }
 """
 
@@ -133,27 +136,25 @@ export { readInside as socialReadInside } from './gif-tools.mjs';
 OJOU_OLD_START = "// 发问之后等她回：找发问之后她发的讯息，她可能分几则说，等到没有新的再合起来。\n"
 OJOU_OLD_END = "\treturn replies.map((message) => message.content).filter(Boolean);\n}\n"
 OJOU_NEW = """// 发问之后等她回：找发问之后她发的讯息，她可能分几则说，等到没有新的再合起来。
-// #86 第 7 条：问大小姐是隐私关卡的例外（她的回答不经过关卡），所以只转交「明确绑在这次发问上」的话
-// （第 1 轮审查：以前不公开的频道收「发问之后紧接着、没人插话」的那几则；她刚好接着聊别件私事、没挂回覆，
-// 原文就会转给公开群聊。她不挂回覆也不 @，2026-11-29 唯读查过）：
-//   - mode 'here'：在现在这个频道问的（来源＝去向，她说什么这里的人本来就看得到）：收发问之后她说的，
-//     到她回了别则或自己的下一则（下一次发问）为止；
-//   - mode 'thread'：在这次发问专用的讨论串里问的（程式在发问前建的、上层是她的小天地）：收讨论串里她说的，
-//     到有别人说话、她回了别则或自己的下一则为止；
-//   - mode 'bound'（跨频道、没有讨论串）：只收她挂回覆指着这次发问的。
-// 不管哪种，挂回覆指着这次发问的一定收；读回来的讯息要是这次发问的那个频道（channel_id 对得上）才算。
-export function ojousamaReplies(messages, askId, { channelId, mode = 'bound', selfId } = {}) {
+// #86 第 7 条：问大小姐是隐私关卡的例外（她的回答不经过关卡），所以只转交「明确绑在这次发问上」的话。
+// 第 2 轮审查（主人 2026-11-29 的决定）：只能在现在这个频道问、在这个频道收回答，不跨频道传话、不开讨论串
+// （来源＝去向，她说什么这里的人本来就看得到）。绑在这次发问上的是：
+//   - 她挂回覆指着这次发问的；
+//   - 发问之后紧接着、中间没人插话的那几则（没挂回覆的）。有别人说话（含自己）、或她回的是别则，之后没挂回覆的都不收。
+// 读回来的讯息要是这个频道的（channel_id 对得上）才算；没给频道就什么都不收。
+export function ojousamaReplies(messages, askId, { channelId } = {}) {
 \tconst where = String(channelId ?? '');
+\tif (!where) return [];
 \tconst after = (messages ?? [])
 \t\t.filter(
 \t\t\t(message) =>
 \t\t\t\t/^\\d+$/.test(String(message?.id ?? '')) &&
 \t\t\t\tBigInt(message.id) > BigInt(askId) &&
-\t\t\t\t(!where || String(message.channel_id ?? '') === where),
+\t\t\t\tString(message.channel_id ?? '') === where,
 \t\t)
 \t\t.sort(oldestFirst);
 \tconst out = [];
-\tlet open = mode === 'here' || mode === 'thread';
+\tlet open = true;
 \tfor (const message of after) {
 \t\tconst hers = message.author?.id === OJOUSAMA.id;
 \t\tconst ref = message.message_reference?.message_id;
@@ -167,39 +168,47 @@ export function ojousamaReplies(messages, askId, { channelId, mode = 'bound', se
 \t\t\tout.push(message);
 \t\t\tcontinue;
 \t\t}
-\t\t// 她回的是别则、自己的下一则（下一次发问），或讨论串里有别人说话了：之后没挂回覆的都不收。
-\t\tif (hers || (selfId && message.author?.id === selfId) || mode === 'thread')
-\t\t\topen = false;
+\t\t// 有人插话（别人或自己），或她回的是别则：之后没挂回覆的都不收。
+\t\topen = false;
 \t}
 \treturn out;
 }
 
-// 这次发问专用的讨论串：建在她的小天地底下、自己建的公开讨论串（权限跟着小天地）。建不起来、或回来的
-// 不是这样的讨论串，就不用（回传 undefined，照旧发在频道里，只收挂回覆指着发问的）。
-async function askThread(rest, channelId, question) {
-\ttry {
-\t\tconst thread = await rest.request('POST', `/channels/${channelId}/threads`, {
-\t\t\tname: `問大小姐：${String(question ?? '').trim()}`.slice(0, 90),
-\t\t\ttype: 11,
-\t\t\tauto_archive_duration: 60,
-\t\t});
-\t\tconst me = await selfId(rest).catch(() => undefined);
-\t\tif (
-\t\t\t/^\\d{5,25}$/.test(String(thread?.id ?? '')) &&
-\t\t\tString(thread.parent_id ?? '') === String(channelId) &&
-\t\t\tthread.type === 11 &&
-\t\t\t(!me || !thread.owner_id || String(thread.owner_id) === String(me))
-\t\t)
-\t\t\treturn String(thread.id);
-\t} catch {
-\t\t/* 建不起来（没有权限等）：不用讨论串。 */
-\t}
-\treturn undefined;
+// 额度（第 2 轮审查）：以前发问发出去以后才记额度，同时叫好几次都会过（一直叫她去问就洗版）。
+// 现在发问前同步预留：每小时全部最多 OJOUSAMA.perHour 次、同一个人请的最多 OJOUSAMA_PER_PERSON 次，
+// 而且同时只能有一个发问在等她回答。讯息没发出去（cancel）就把预留的还回去；等完了（finish）放开「在等」。
+const OJOUSAMA_PER_PERSON = 2;
+const ojousamaQuota = { asks: [], waiting: false };
+export function reserveOjousama(asker, now = Date.now(), quota = ojousamaQuota) {
+\twhile (quota.asks.length && now - quota.asks[0].at > 3_600_000) quota.asks.shift();
+\tif (quota.waiting)
+\t\treturn { refused: '上一個問題還在等她回答，等她回完再問。' };
+\tif (quota.asks.length >= OJOUSAMA.perHour)
+\t\treturn {
+\t\t\trefused: `这一小时已经问过她 ${OJOUSAMA.perHour} 次了，晚点再去，先跟大家说你也不确定。`,
+\t\t};
+\tconst who = String(asker ?? '') || '?';
+\tif (quota.asks.filter((row) => row.who === who).length >= OJOUSAMA_PER_PERSON)
+\t\treturn {
+\t\t\trefused: `这一小时已经替同一个人问过她 ${OJOUSAMA_PER_PERSON} 次了，先跟对方说你也不确定。`,
+\t\t};
+\tconst row = { at: now, who };
+\tquota.asks.push(row);
+\tquota.waiting = true;
+\tlet done = false;
+\tconst settle = (refund) => {
+\t\tif (done) return;
+\t\tdone = true;
+\t\tquota.waiting = false;
+\t\tif (!refund) return;
+\t\tconst index = quota.asks.indexOf(row);
+\t\tif (index >= 0) quota.asks.splice(index, 1);
+\t};
+\treturn { cancel: () => settle(true), finish: () => settle(false) };
 }
 
-async function waitForOjousama(rest, channelId, afterId, { mode = 'bound' } = {}) {
+async function waitForOjousama(rest, channelId, afterId) {
 \tconst deadline = Date.now() + OJOUSAMA.waitMs;
-\tconst me = await selfId(rest).catch(() => undefined);
 \tlet seen = 0;
 \tlet replies = [];
 \twhile (Date.now() < deadline) {
@@ -208,16 +217,20 @@ async function waitForOjousama(rest, channelId, afterId, { mode = 'bound' } = {}
 \t\t\t'GET',
 \t\t\t`/channels/${channelId}/messages?after=${afterId}&limit=20`,
 \t\t);
-\t\treplies = ojousamaReplies(messages, afterId, { channelId, mode, selfId: me });
+\t\treplies = ojousamaReplies(messages, afterId, { channelId });
 \t\tif (replies.length && replies.length === seen) break;
 \t\tseen = replies.length;
 \t}
 \treturn replies.map((message) => message.content).filter(Boolean);
 }
 """
+OJOU_DESCRIPTION_OLD = "不填 channel_id 就发到「大小姐的小天地」，也可以填现在这个频道；会 @ 她，等她回答（一分钟内）后把她的话交回给你。在别的频道问的，就回原本的频道更正；在同一个频道问的，大家都看到她的回答了，有反应就好，不用转述。工具失败时，那是工具的错误讯息，不是大小姐说的话。只问图片的事，不要每张图都去问；一小时最多 5 次。"
+OJOU_DESCRIPTION_NEW = "只能在现在这个频道问：会在这里 @ 她、等她在这里回答（一分钟内），再把她针对这次发问说的话交回给你；不能到别的频道或「大小姐的小天地」去问，channel_id 不用填。大家都看到她的回答了，有反应就好，不用转述。工具失败时，那是工具的错误讯息，不是大小姐说的话。只问图片的事，不要每张图都去问；一次只能问一个（上一个还在等就先别问），一小时最多 5 次、同一个人请你问的最多 2 次。"
 DISCORD = [
     ("import { readInside, workspaceRoots } from './gif-tools.mjs';\n",
      "import { readInside, workspaceRoots } from './gif-tools.mjs';\nimport { listableChannels, staleVisibility } from './privacy-gate.mjs';\n"),
+    # 第 2 轮审查：额度改成发问前同步预留（reserveOjousama），旧的计数拿掉。
+    ("const ojousamaAsks = [];\n", ""),
     # 第 8 条：群聊只列这里的人看得到的频道（第 1 轮审查：照当次 REST 的权限算，连服务器一起问）。
     ("""		description:
 			'列出这个 Discord 服务器的频道（id、名称、类型、分类、主题）。',
@@ -234,14 +247,22 @@ DISCORD = [
 					() => rest.request('GET', `/guilds/${guildId}`),
 				)
 			).map("""),
-    # 第 7 条：只在现在这个频道或她的小天地问；回答要绑在这次发问上（第 1 轮审查）。
+    # 第 7 条（第 2 轮审查，主人 2026-11-29）：只能在现在这个频道问、在这里收回答；说明也照这样写。
+    (OJOU_DESCRIPTION_OLD, OJOU_DESCRIPTION_NEW),
     ("""			{ image, question, channel_id },
 			{ attachment, imageForOjousama },
 		) => {""",
      """			{ image, question, channel_id },
-			{ attachment, imageForOjousama, here },
+			{ attachment, imageForOjousama, here, asker },
 		) => {"""),
-    ("""			const channelId = channel_id ?? OJOUSAMA.channel;
+    ("""			const now = Date.now();
+			while (ojousamaAsks.length && now - ojousamaAsks[0] > 3_600_000)
+				ojousamaAsks.shift();
+			if (ojousamaAsks.length >= OJOUSAMA.perHour)
+				throw notAsked(
+					'这一小时已经问过她 5 次了，晚点再去，先跟大家说你也不确定。',
+				);
+			const channelId = channel_id ?? OJOUSAMA.channel;
 			let prepared, sent;
 			try {
 				prepared = await imageForOjousama(image);
@@ -249,27 +270,22 @@ DISCORD = [
 					rest,
 					channelId,
 """,
-     """			const channelId = channel_id ?? OJOUSAMA.channel;
-			if (channelId !== OJOUSAMA.channel && channelId !== here)
-				throw notAsked('只能在現在這個頻道或「大小姐的小天地」問她。');
-			// #86 第 7 条（第 1 轮审查）：核对来源与去向。在现在这个频道问（来源＝去向）：她说的照收。
-			// 在她的小天地问、回答要带回现在这个频道（跨频道）：先建这次发问专用的讨论串、发问发在里面，只收讨论串里
-			// 她说的；建不起来就发在频道里，只收挂回覆指着这次发问的。绑不上就当她还没回。
-			const sameChannel = Boolean(here) && channelId === here;
-			let askIn = channelId;
-			let mode = sameChannel ? 'here' : 'bound';
-			let thread;
+     """			// #86 第 7 条（第 2 轮审查，主人 2026-11-29 的决定）：只能在现在这个频道问、在这个频道收回答，
+			// 不跨频道传话、不开讨论串。没有「现在这个频道」（心跳等）就不问。
+			const channelId = String(channel_id ?? here ?? '');
+			if (!here || channelId !== String(here))
+				throw notAsked(
+					'只能在現在這個頻道問她（在哪裡問就在哪裡等她回答，不能到別的頻道或「大小姐的小天地」問）。',
+				);
+			// 第 2 轮审查：额度在发问前同步预留（每小时全部、同一个人），同时只能有一个发问在等。
+			const slot = reserveOjousama(asker);
+			if (slot.refused) throw notAsked(slot.refused);
 			let prepared, sent;
 			try {
 				prepared = await imageForOjousama(image);
-				if (!sameChannel) thread = await askThread(rest, channelId, question);
-				if (thread) {
-					askIn = thread;
-					mode = 'thread';
-				}
 				sent = await postMessage(
 					rest,
-					askIn,
+					channelId,
 """),
     ("""			} catch (error) {
 				throw notAsked(String(error?.message ?? error));
@@ -277,20 +293,24 @@ DISCORD = [
 			ojousamaAsks.push(now);
 			const answer = await waitForOjousama(rest, channelId, sent.id);""",
      """			} catch (error) {
-				// 讨论串建好了、发问却没发出去：把空的讨论串收掉（收不掉就算了）。
-				if (thread && !sent)
-					await rest.request('DELETE', `/channels/${thread}`).catch(() => {});
+				// 讯息没发出去：预留的额度还回去。
+				slot.cancel();
 				throw notAsked(String(error?.message ?? error));
 			}
-			ojousamaAsks.push(now);
-			const answer = await waitForOjousama(rest, askIn, sent.id, { mode });"""),
+			let answer;
+			try {
+				answer = await waitForOjousama(rest, channelId, sent.id);
+			} finally {
+				slot.finish();
+			}"""),
     ("""						note: '讯息有发出去，但大小姐一分多钟内没有回答（可能在忙或额度用完了）。她什么都没说，不要替她编答案。',""",
      """						note: '讯息有发出去，但大小姐还没回（一分多钟内没有针对这次发问的回答，可能在忙或额度用完了）。她什么都没说，不要替她编答案。',"""),
-    # wrapper：给 run 的东西多两样；在这个频道发过讯息就告诉她这则就是回覆（第 4 条）。
+    # wrapper：给 run 的东西多三样；在这个频道发过讯息就告诉她这则就是回覆（第 4 条）。
     ("""					// 读到的讯息过统一的隐私关卡（runtime.discordReadable）；runtime 没有这一关就什么都不给。
 					screen: async (channelId, messages) =>""",
-     """					// #86 第 7 条：现在这个频道（问大小姐：在这里问的，她的回答这里的人本来就看得到）。
+     """					// #86 第 7 条：现在这个频道（问大小姐只能在这里问、在这里收回答）与请她问的人（额度照人算）。
 					here: source?.channelId,
+					asker: source?.authorId,
 					// #86 第 8 条：群聊（含心跳）只列这里的人都看得到的频道；主人私讯与本机私人会话列全部。
 					// 第 1 轮审查：公开与否照当次 REST 拿到的服务器与权限覆写算，不用可见性快取放行；
 					// 当次跟快取对不上（权限刚改、闸道事件还没到）就作废那个服务器的快取。
@@ -340,6 +360,11 @@ DISCORD = [
 				const message = JSON.stringify(data).slice(0, 6000);
 				log(true, message);"""),
 ]
+
+# ---- dsh-social-presets/cordis.patch.yml（她的人设）：问大小姐只能在现在这个频道（第 7 条，第 2 轮审查） ----
+PERSONA_OLD = "她回答後：如果是在別的頻道問的（像大小姐的小天地），回原本的頻道更正，可以老實說是去問了大小姐；如果就在原本的頻道問，大家都看到她的回答了，不用轉述，自然地反應一句就好"
+PERSONA_NEW = "只能在現在這個頻道問（不能到別的頻道或大小姐的小天地問），她會在這裡回答；大家都看到她的回答了，不用轉述，自然地反應一句就好"
+PRESETS_PAIRS = [(PERSONA_OLD, PERSONA_NEW)]
 
 # ---- gateway-scopes.mjs ----
 GATEWAY = [
@@ -464,6 +489,7 @@ CHANGED = sorted([
     f"{PLUGIN}/gateway-scopes.mjs",
     f"{PLUGIN}/index.js",
     f"{PLUGIN}/natural-participation.mjs",
+    PRESETS,
 ])
 
 
@@ -524,6 +550,7 @@ def plan(old, repo):
     texts[f"{PLUGIN}/index.js"] = apply_pairs(read(plugin / "index.js"), INDEX, "index.js")
     texts[f"{PLUGIN}/natural-participation.mjs"] = apply_pairs(
         read(plugin / "natural-participation.mjs"), PARTICIPATION, "natural-participation.mjs")
+    texts[PRESETS] = apply_pairs(read(old / PRESETS), PRESETS_PAIRS, "cordis.patch.yml")
     return texts
 
 

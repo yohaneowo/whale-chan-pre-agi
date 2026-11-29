@@ -198,7 +198,7 @@ test('#86 第 8 条：当次 REST 跟可见性快取对不上（权限刚改、�
 	assert.equal(
 		staleVisibility(rows, {
 			guild: freshGuild,
-			isPublic: (id) => ['11', '14', '31'].includes(id),
+			isPublic: (id) => ['10', '11', '14', '31'].includes(id),
 		}),
 		true,
 		'快取说 14 公开，当次说不公开',
@@ -206,7 +206,7 @@ test('#86 第 8 条：当次 REST 跟可见性快取对不上（权限刚改、�
 	assert.equal(
 		staleVisibility(rows, {
 			guild: freshGuild,
-			isPublic: (id) => ['11', '31'].includes(id),
+			isPublic: (id) => ['10', '11', '31'].includes(id),
 		}),
 		false,
 	);
@@ -246,7 +246,8 @@ test('#86 第 4 条：最后那段跟工具送过的一样才略过；有新内�
 		true,
 		'只差标点空白',
 	);
-	assert.equal(repeatsToolText('總共 1,234 元', sent), true, '是送过的一部分');
+	// 第 2 轮审查：只是送过的一部分不算（只有全文等价才略过）。
+	assert.equal(repeatsToolText('總共 1,234 元', sent), false, '是送过的一部分');
 	assert.equal(repeatsToolText('', sent), true, '没有字');
 	assert.equal(
 		repeatsToolText('所以結論是：這個月超支了 200 元，下個月少買點零食', sent),
@@ -266,4 +267,83 @@ test('#86 第 4 条：最后那段跟工具送过的一样才略过；有新内�
 		false,
 		'工具没送过字',
 	);
+});
+
+// ---- 第 2 轮审查 ----
+test('#86 第 4 条（第 2 轮审查）：只有确定全文等价才算重复；只差一个数字或正负号的结论照送', async () => {
+	const { repeatsToolText } = await import('./turn-guard.mjs');
+	assert.equal(
+		repeatsToolText('改到下午 5 點', ['改到下午 3 點']),
+		false,
+		'下午 3 點→5 點',
+	);
+	assert.equal(
+		repeatsToolText('這個月 -100 元', ['這個月 +100 元']),
+		false,
+		'+100→-100',
+	);
+	assert.equal(
+		repeatsToolText('總共 1,234 元', ['算好了：總共 1,234 元，檔案在這 拿去']),
+		false,
+		'只是送过的一部分，不是全文等价',
+	);
+	assert.equal(
+		repeatsToolText('答案是 1.5', ['答案是 15']),
+		false,
+		'小数点不能忽略',
+	);
+	assert.equal(
+		repeatsToolText('算好了！總共１２３４元 😄', ['算好了，總共 1,234 元']),
+		true,
+		'只差空白、全形半形、千分位、标点与表情',
+	);
+});
+
+test('#86 第 8 条（第 2 轮审查）：只有分类自己的公开与否跟快取对不上，也要作废快取', async () => {
+	const { staleVisibility } = await import('./privacy-gate.mjs');
+	const rows = channelRows();
+	// 频道都对得上；只有分类 10（当次公开）快取说不公开、分类 20（当次不公开）快取说公开。
+	const channelsOk = ['11', '31'];
+	assert.equal(
+		staleVisibility(rows, {
+			guild: freshGuild,
+			isPublic: (id) => [...channelsOk, '20'].includes(id),
+		}),
+		true,
+		'不公开的分类 20 快取说公开',
+	);
+	assert.equal(
+		staleVisibility(rows, {
+			guild: freshGuild,
+			isPublic: (id) => channelsOk.includes(id),
+		}),
+		true,
+		'公开的分类 10 快取说不公开',
+	);
+	assert.equal(
+		staleVisibility(rows, {
+			guild: freshGuild,
+			isPublic: (id) => [...channelsOk, '10'].includes(id),
+		}),
+		false,
+	);
+});
+
+test('#86 第 8 条（第 2 轮审查）：列出来的频道上层分类没列出来（不公开），parent_id 要遮掉', async () => {
+	const { listableChannels } = await import('./privacy-gate.mjs');
+	const group = listableChannels(channelRows(), {
+		guild: freshGuild,
+		current: '12',
+	});
+	const byId = Object.fromEntries(group.map((row) => [row.id, row]));
+	assert.equal(byId['31'].parent_id, null, '秘密分類 30 的 id 不能露出来');
+	assert.equal(byId['11'].parent_id, '10', '公开的分类照旧');
+	assert.ok(!JSON.stringify(group).includes('"30"'));
+	// 主人私讯列全部，照原样。
+	const full = listableChannels(channelRows(), { full: true });
+	assert.equal(full.find((row) => row.id === '31').parent_id, '30');
+	// 不改到传进来的资料。
+	const rows = channelRows();
+	listableChannels(rows, { guild: freshGuild, current: '12' });
+	assert.equal(rows.find((row) => row.id === '31').parent_id, '30');
 });

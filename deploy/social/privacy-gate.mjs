@@ -405,20 +405,29 @@ export function listableChannels(
 			? guild
 			: undefined;
 	const here = String(current ?? '');
-	return list.filter(
+	const shown = list.filter(
 		(row) =>
 			(row?.type !== 4 && here !== '' && String(row?.id) === here) ||
 			(fresh !== undefined && ChannelVisibility.everyone(fresh, row)),
 	);
+	// 第 2 轮审查：上层分类没列出来（不公开）的，parent_id 也遮掉（不然不公开分类的 id 还是露出来）。
+	const ids = new Set(shown.map((row) => String(row?.id)));
+	return shown.map((row) =>
+		row?.parent_id !== undefined &&
+		row.parent_id !== null &&
+		!ids.has(String(row.parent_id))
+			? { ...row, parent_id: null }
+			: row,
+	);
 }
 
 // 当次 REST 算出来的公开与否跟可见性快取对不上（权限刚改、闸道事件还没到）：回传 true，叫的人作废那个服务器的快取。
+// 第 2 轮审查：分类也比（快取里分类也记着公开与否；只有分类对不上也要作废）。
 export function staleVisibility(rows, { guild, isPublic = () => false } = {}) {
 	if (!guild || !Array.isArray(rows)) return false;
 	return rows.some(
 		(row) =>
 			row?.id !== undefined &&
-			row.type !== 4 &&
 			(isPublic(String(row.id)) === true) !==
 				ChannelVisibility.everyone(guild, row),
 	);

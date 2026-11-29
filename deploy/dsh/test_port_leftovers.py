@@ -35,6 +35,9 @@ def fake_release(root):
     write(plugin / "gateway-scopes.mjs", join(pl.GATEWAY))
     write(plugin / "index.js", join(pl.INDEX))
     write(plugin / "natural-participation.mjs", join(pl.PARTICIPATION))
+    presets = root / getattr(pl, "PRESETS", "web/node_modules/dsh-social-presets/cordis.patch.yml")
+    presets.parent.mkdir(parents=True)
+    write(presets, "prefix: " + getattr(pl, "PERSONA_OLD", "她回答後：如果是在別的頻道問的") + "\n")
 
 
 class PortLeftovers(unittest.TestCase):
@@ -59,19 +62,32 @@ class PortLeftovers(unittest.TestCase):
         self.assertIn("progressPost(turn)", krita)
         self.assertIn("export function kritaLatest", krita)
         self.assertIn("budget()", krita)
-        # 第 1 轮审查：记下的版本带时间、贴过的标成贴过、之后又画过标成旧稿。
-        self.assertIn("at: Date.now()", krita)
-        self.assertIn("turn.latest.posted = true", krita)
-        self.assertIn("turn.latest.stale = true", krita)
+        # 第 2 轮审查：照作品和版本记（贴过没有、第一次看到的时间、这一轮可以交的），不再只记最后一版。
+        self.assertIn("noteKritaVersion(turn, { job: result.job, revision: result.revision, data });", krita)
+        self.assertIn("if (preview) noteKritaPosted(turn, result.job, result.revision);", krita)
+        self.assertIn("noteKritaAction(turn, args.action, result.data?.job ?? result.job ?? args.job);", krita)
+        self.assertIn("return turn ? kritaVersion(turn) : undefined;", krita)
+        self.assertNotIn("turn.latest =", krita)
         discord = (new / pl.SOCIAL / "discord-tools.mjs").read_text(encoding="utf-8")
         self.assertIn("export function ojousamaReplies", discord)
         self.assertIn("listableChannels(rows", discord)
         self.assertIn("沒有新的話就不用再回文字", discord)
         self.assertNotIn("再回的文字不會送出", discord)
-        # 第 1 轮审查：问大小姐的回答要绑这次发问（讨论串或挂回覆），核对来源；列频道用当次 REST 的权限。
-        self.assertIn("/channels/${channelId}/threads", discord)
-        self.assertIn("mode = 'bound'", discord)
+        # 第 2 轮审查（主人 2026-11-29）：问大小姐只能在现在这个频道问，不跨频道、不开讨论串；
+        # 额度发问前同步预留。列频道用当次 REST 的权限。
+        self.assertNotIn("/threads", discord)
+        self.assertNotIn("askThread", discord)
+        self.assertNotIn("mode", discord)
+        self.assertNotIn("ojousamaAsks", discord)
+        self.assertNotIn("不填 channel_id 就发到", discord)
+        self.assertIn("只能在现在这个频道问", discord)
+        self.assertIn("if (!here || channelId !== String(here))", discord)
+        self.assertIn("const slot = reserveOjousama(asker);", discord)
+        self.assertIn("asker: source?.authorId,", discord)
         self.assertNotIn("publicChannel", discord)
+        presets = (new / pl.PRESETS).read_text(encoding="utf-8")
+        self.assertIn("只能在現在這個頻道問", presets)
+        self.assertNotIn("如果是在別的頻道問的", presets)
         self.assertRegex(discord, r"return listableChannels\(rows, \{\s+guild,")
         self.assertIn("staleVisibility(", discord)
         gateway = (new / pl.PLUGIN / "gateway-scopes.mjs").read_text(encoding="utf-8")

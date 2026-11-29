@@ -2001,3 +2001,156 @@ test('#86 第 2 条：聊天会话的说明写出这个频道画室的状态（�
 	assert.match(after, /23:08.*0w0.*畫好了/s);
 	assert.equal(studioRecentNote(studio, ids(9)), '', '别的频道不附');
 });
+
+// ---- #86 第 5 条（第 2 轮审查）：照作品和版本记「已贴过」与「这一轮可以交的版本」 ----
+test('#86 第 5 条（第 2 轮审查）：A 已贴→看 B→再看 A，还记得 A 贴过；第一次看到的时间不会因为重看而变新', async () => {
+	const { kritaVersion, noteKritaAction, noteKritaPosted, noteKritaVersion } =
+		await import('./studio.mjs');
+	const A = 'work-' + 'a'.repeat(24);
+	const B = 'work-' + 'b'.repeat(24);
+	const turn = {};
+	noteKritaAction(turn, 'start', A);
+	noteKritaAction(turn, 'paint', A);
+	noteKritaVersion(
+		turn,
+		{ job: A, revision: 'rev-1', data: Buffer.from('A1') },
+		1_000,
+	);
+	noteKritaPosted(turn, A, 'rev-1');
+	noteKritaAction(turn, 'start', B);
+	noteKritaVersion(
+		turn,
+		{ job: B, revision: 'rev-1', data: Buffer.from('B1') },
+		2_000,
+	);
+	assert.equal(kritaVersion(turn).posted, false, 'B 还没贴过');
+	noteKritaVersion(
+		turn,
+		{ job: A, revision: 'rev-1', data: Buffer.from('A1') },
+		3_000,
+	);
+	const back = kritaVersion(turn);
+	assert.equal(back.job, A);
+	assert.equal(back.posted, true, '回头看 A：A 那一版贴过了');
+	assert.equal(back.at, 1_000, '时间是第一次看到的，不是重看的');
+	assert.equal(back.stale, false, '画 B 不会让 A 变成旧稿');
+	assert.equal(back.data.toString(), 'A1');
+});
+
+test('#86 第 5 条（第 2 轮审查）：这一轮没开过、没动过的旧作品，重看也不算这一轮可以交的', async () => {
+	const { kritaVersion, noteKritaAction, noteKritaVersion } =
+		await import('./studio.mjs');
+	const OLD = 'work-' + 'c'.repeat(24);
+	const NEW = 'work-' + 'd'.repeat(24);
+	const turn = {};
+	noteKritaVersion(
+		turn,
+		{ job: OLD, revision: 'rev-9', data: Buffer.from('old') },
+		5_000,
+	);
+	assert.equal(kritaVersion(turn).stale, true, '重看以前的作品：旧稿');
+	noteKritaAction(turn, 'start', NEW);
+	noteKritaVersion(
+		turn,
+		{ job: NEW, revision: 'rev-1', data: Buffer.from('new') },
+		6_000,
+	);
+	assert.equal(kritaVersion(turn).stale, false);
+	// 又动过 NEW：刚才那版是旧稿；再看一次（同一个版本，Krita 说画布就是这版）又算现在的。
+	noteKritaAction(turn, 'layer_visibility', NEW);
+	assert.equal(kritaVersion(turn).stale, true, '动过以后，之前看的那版是旧稿');
+	noteKritaVersion(
+		turn,
+		{ job: NEW, revision: 'rev-2', data: Buffer.from('new2') },
+		7_000,
+	);
+	assert.equal(kritaVersion(turn).stale, false);
+	// 不知道动的是哪件：全部当旧稿。
+	noteKritaAction(turn, 'plan_strokes_from_image', undefined);
+	assert.equal(kritaVersion(turn).stale, true);
+	// 只看、只交不算动过。
+	noteKritaVersion(
+		turn,
+		{ job: NEW, revision: 'rev-2', data: Buffer.from('new2') },
+		8_000,
+	);
+	for (const action of ['preview', 'deliver', 'recent', 'brushes', 'inspect'])
+		noteKritaAction(turn, action, NEW);
+	assert.equal(kritaVersion(turn).stale, false);
+	assert.equal(kritaVersion({}), undefined);
+});
+
+test('#86 第 5 条（第 2 轮审查）：期限到时，A 贴过→看 B→再看 A：不再贴 A；重看旧作品不交', async () => {
+	const {
+		Studio,
+		STUDIO_TEXT,
+		kritaVersion,
+		noteKritaAction,
+		noteKritaPosted,
+		noteKritaVersion,
+	} = await import('./studio.mjs');
+	const notes = [];
+	const timers = manualTimers();
+	const A = 'work-' + 'a'.repeat(24);
+	const B = 'work-' + 'b'.repeat(24);
+	const OLD = 'work-' + 'c'.repeat(24);
+	const turns = {};
+	let released;
+	const studio = new Studio({
+		run: (item) => {
+			const turn = (turns[item.messageId] = {});
+			if (item.messageId === ids(201)) {
+				noteKritaAction(turn, 'start', A);
+				noteKritaVersion(turn, {
+					job: A,
+					revision: 'rev-1',
+					data: Buffer.from('A1'),
+				});
+				noteKritaPosted(turn, A, 'rev-1');
+				noteKritaAction(turn, 'start', B);
+				noteKritaVersion(turn, {
+					job: B,
+					revision: 'rev-1',
+					data: Buffer.from('B1'),
+				});
+				noteKritaVersion(turn, {
+					job: A,
+					revision: 'rev-1',
+					data: Buffer.from('A1'),
+				});
+			} else
+				noteKritaVersion(turn, {
+					job: OLD,
+					revision: 'rev-1',
+					data: Buffer.from('OLD'),
+				});
+			return new Promise((resolve) => {
+				released = resolve;
+			});
+		},
+		notify: async (item, text, _signal, image) =>
+			notes.push([item.messageId, text, image?.data?.toString()]),
+		latest: (item) => kritaVersion(turns[item.messageId] ?? {}),
+		timer: timers.timer,
+		deadlineMs: 600_000,
+		graceMs: 30_000,
+		log: () => {},
+	});
+	const timeout = async (n) => {
+		studio.request(job(n));
+		await flush(30);
+		timers.fire(600_000);
+		await flush();
+		released({ delivered: 'preview', status: 'cancelled' });
+		await flush(30);
+		await studio.idle;
+	};
+	await timeout(101);
+	assert.deepEqual(notes.at(-1), [ids(201), STUDIO_TEXT.partial, undefined]);
+	await timeout(102);
+	assert.notEqual(
+		notes.at(-1)?.[2],
+		'OLD',
+		'重看的旧作品不能当成这次画的交出去',
+	);
+});

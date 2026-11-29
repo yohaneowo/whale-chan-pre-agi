@@ -29,6 +29,17 @@
 | 其他（第 6 条）  | 旧的 404 抹掉比较新的讨论串结果                                                                                                         | `recall-rules.mjs` 的 `warmChannel`：查询过时（版本变了或有更新的查询）就不用这个 404                                                                                                                                                                                                                                                                     |
 | 其他（第 11 条） | 切换时可能采用同一秒内上一次启动的「就绪」日志                                                                                          | `deploy.sh`：`switch` 记下重启前的 `InvocationID`，等到换成新的，只看 `journalctl _SYSTEMD_INVOCATION_ID=<这一次>`；`check` 也照现在这一次的启动识别查                                                                                                                                                                                                    |
 
+## 第 2 轮审查修的（Sol，2026-11-29）
+
+| 审查                  | 问题                                                                       | 怎么修                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 主人的决定（第 7 条） | 「问大小姐」跨频道传话、开讨论串                                           | 主人 2026-11-29：只能在同一个频道问、在同一个频道收回答。`discord-tools.mjs`：拿掉讨论串与跨频道（`askThread`、`mode` 都没了），不是现在这个频道（含她的小天地、心跳没有频道）就不问；回答只收挂回覆指着这次发问的，或紧接着发问、中间没人插话的。工具说明与人设（`dsh-social-presets/cordis.patch.yml`、`persona-group.md`）那句也改成只能在现在这个频道问 |
+| Medium（第 7 条）     | 一直叫她问大小姐会洗版：等发问发出去以后才记额度，同时叫好几次都会过       | `reserveOjousama`：发问前同步预留（每小时全部 5 次、同一个人 2 次），同时只能有一个发问在等；发不出去就还回去                                                                                                                                                                                                                                               |
+| Medium（第 4 条）     | 结论被当成重复吞掉（「下午 3 點→5 點」「+100→-100」）                      | `turn-guard.mjs` 的 `repeatsToolText`：只有全文等价才算（只忽略空白、@ 与自订表情、千分位、跟数字不相邻的标点与表情；数字旁的正负号、小数点等照留），不再比「包含」或「九成相同」                                                                                                                                                                           |
+| Medium（第 5 条）     | 画室：A 已贴→看 B→再看 A 就忘了贴过；重看旧作品拿到新的时间                | `studio.mjs` 的 `noteKritaAction`／`noteKritaVersion`／`noteKritaPosted`／`kritaVersion`：照作品和版本记第一次看到的时间、贴过没有；这一轮开过或动过、而且之后没再动过的才算这一轮可以交的。`krita-tools.mjs` 改用这几个                                                                                                                                    |
+| Medium（第 8 条）     | 只有分类跟快取对不上时没作废快取；列出来的频道带着不公开分类的 `parent_id` | `privacy-gate.mjs`：`staleVisibility` 分类也比；`listableChannels` 上层分类没列出来的 `parent_id` 遮成 `null`                                                                                                                                                                                                                                               |
+| Medium（第 11 条）    | 读到启动识别以后 dsh 马上又重启，拿上一次的就绪替新的这次放行              | `deploy.sh`：`switch` 看到「上锁就绪」以后再读一次启动识别，一样而且还在跑才算；`check` 最后再核对一次                                                                                                                                                                                                                                                      |
+
 ## 第 10 条：按服务器分工作区（没做）
 
 要真的分开，不只是换资料夹：
@@ -46,11 +57,12 @@
   - `deploy/social/recall-rules.test.mjs`「#86 第 6 条」；`studio.test.mjs`「#86 第 1、2、5 条」；`leftovers.test.mjs`（第 3、8 条）；`attachments.test.mjs`「#86 第 9 条」（第二项要 Linux）；`tools-lock.test.mjs`「#86 第 9、11 条」（分享那项要 Linux）；`deploy/dsh/natural-participation.test.mjs`「#86 第 4 条」；`deploy/lock/test_lock.py` 的 `test_restore_leaves_unbacked_paths_alone`、`test_switch_needs_every_interceptor`、`test_check_needs_every_interceptor`（要 Linux）；`deploy/dsh/test_port_leftovers.py`（接点）。
   - 正式版副本：[`leftovers-repro.mjs`](leftovers-repro.mjs)（第 1、3、4、5、7、8、9 条；krita 那两项要 VM 的 sharp、附件抢档要 Linux）。
   - 第 1 轮审查（修前＝7029b47 的程式配新测试，全部失败；修后全部通过）：`leftovers.test.mjs` 的第 8 条两项、第 4 条两项；`recall-rules.test.mjs`「第 6 条，第 1 轮审查」；`studio.test.mjs`「已经贴过的那一版不再贴…」；`natural-participation.test.mjs`「工具在这个频道送过的字…」；`test_lock.py` 的 `test_switch_only_trusts_this_start`、`test_check_only_trusts_this_start`（要 Linux）；`leftovers-repro.mjs` 的第 4、5（第 1 轮审查）、7、8 条。
+  - 第 2 轮审查（修前＝97ad0a2 的程式配新测试，全部失败；修后全部通过）：`leftovers.test.mjs` 的「第 2 轮审查」三项（第 4、8 条）；`studio.test.mjs` 的「第 5 条（第 2 轮审查）」三项；`test_port_leftovers.py`（接点）；`test_lock.py` 的 `test_switch_rechecks_the_start_after_ready`、`test_check_rechecks_the_start_after_ready`（要 Linux）；`leftovers-repro.mjs` 的第 5（第 2 轮审查，要 VM 的 sharp）、7（两项）、8（第 2 轮审查）条。
 - 真模型（VM 沙盒，[`leftovers-sandbox.sh`](leftovers-sandbox.sh)＋`studio-sandbox-probe.mjs` 的 `chatdraw2`、`draw`）：修前＝现行 release，修后＝`port_leftovers.py stage` 的复本；一次只跑一件事，盯着 krita-guard。数字在回报里。
 - 回归：`typing-hang-repro.mjs`、`memory-rules-repro.mjs`、`privacy-exits.mjs` 对修后的副本全过。
 
 ## 部署（还没做，要主人同意）
 
-1. VM 上用 root：`python3 port_leftovers.py release <新名字> <仓库根目录>`（从 current 做新 release、MANIFEST、唯读；只差 13 个档），用 `freeze.py select` 切换、重启 dsh。
+1. VM 上用 root：`python3 port_leftovers.py release <新名字> <仓库根目录>`（从 current 做新 release、MANIFEST、唯读；只差 14 个档，第 2 轮审查多了人设 `cordis.patch.yml`），用 `freeze.py select` 切换、重启 dsh。
 2. `deploy/lock` 的 `deploy.sh`、`rollback.sh`、`perms.py` 换成这一版（以后的切换、检查与回滚用）。
 3. 回滚：`freeze.py select` 切回 `…-lock1129b` 再重启。

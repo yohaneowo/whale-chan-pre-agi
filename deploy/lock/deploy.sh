@@ -231,11 +231,14 @@ switch() {
   # 等它起来、而且这一次启动的日志里有「上锁就绪」（三道关键拦截都接上）；等不到、或印的是「上锁不完整」就复原
   # （切回旧 release、再重启）。#86 第 11 条：以前只看「已上锁」，拦截没接上也会印那一行。
   # 第 1 轮审查：只认这次重启的启动识别（跟重启前的不一样才算），不照时间查。
+  # 第 2 轮审查：读到启动识别以后 dsh 可能马上又重启（新的那次还没就绪）：看到「上锁就绪」以后再读一次，
+  # 还是同一个启动识别、而且还在跑，才算这一次就绪（不拿上一次的就绪替新的这次放行）。
   local i ok=0 inv=
   for (( i=0; i<WAIT_SECS; i+=3 )); do
     inv=$(invocation)
     if [ -n "$inv" ] && [ "$inv" != "$before" ]; then
-      if $SYSTEMCTL is-active -q dsh.service && ready "$inv"; then
+      if $SYSTEMCTL is-active -q dsh.service && ready "$inv" &&
+         [ "$(invocation)" = "$inv" ] && $SYSTEMCTL is-active -q dsh.service; then
         ok=1; break
       fi
       if started_log "$inv" | grep -a -q '\[tools-lock\] 上锁不完整'; then
@@ -270,6 +273,9 @@ check() {
   guard
   # #86 第 11 条：三道关键拦截都接上（日志有「上锁就绪」）才算通过。
   ready "$inv" || { echo "这一次启动的日志里没有「上锁就绪」：关键拦截没有全部接上"; exit 6; }
+  # 第 2 轮审查：最后再核对一次现在的启动识别（中途又重启过，看到的就绪是上一次的）。
+  [ -n "$inv" ] && [ "$(invocation)" = "$inv" ] && $SYSTEMCTL is-active -q dsh.service ||
+    { echo "检查途中 dsh 又重启了（启动识别变了）：这次的就绪还没确认，等一下再跑 check"; exit 6; }
   echo "上锁就绪"
 }
 
