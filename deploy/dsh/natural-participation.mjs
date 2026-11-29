@@ -480,27 +480,31 @@ export class NaturalParticipation {
 
 	// 工具（discord_send_message、Krita 预览／交付）在这一轮里送到频道的讯息，
 	// 由 turn-guard 按「是哪则讯息送出的」（挂的回复或工具执行时记下的来源）记到那则呼叫名下。
-	recordToolMessage(channelId, messageId) {
+	// content 是 Discord 回的实际内容：桥接拿这一轮最后那段文字跟它比，真的重复才略过（#86 第 4 条）。
+	recordToolMessage(channelId, messageId, _sentId, content) {
 		const call = this.calls.get(String(messageId));
-		if (call && call.channelId === String(channelId)) call.tool++;
+		if (!call || call.channelId !== String(channelId)) return;
+		call.tool++;
+		(call.toolTexts ??= []).push(typeof content === 'string' ? content : '');
 	}
 
-	// #86 第 4 条：这则呼叫已经由工具（discord_send_message）在这个频道回过了。桥接用它决定这一轮最后的文字
-	// 还要不要送（2026-11-29 算数那则：工具附档回了一则，最后又多送一句「已將結果寫進檔案…」）。
-	answeredByTool(channelId, messageId) {
+	// #86 第 4 条：工具在这个频道替这则呼叫送过的字（没送过就是 undefined）。
+	// 第 1 轮审查：以前只要工具送过就略过她最后那段文字，工具只贴了附件或去问大小姐时，真正的结论就被吞掉；
+	// 现在桥接拿最后那段跟这些字比（turn-guard 的 repeatsToolText），真的重复才略过。
+	toolTexts(channelId, messageId) {
 		const call = this.calls.get(String(messageId));
-		return Boolean(
-			call && call.channelId === String(channelId) && call.tool > 0,
-		);
+		if (!call || call.channelId !== String(channelId) || !call.tool)
+			return undefined;
+		return [...(call.toolTexts ?? [])];
 	}
 
-	// 桥接略过了这一轮最后的文字（工具已经回过）：只记一行，不写内文。
+	// 桥接略过了这一轮最后的文字（跟工具送过的重复）：只记一行，不写内文。
 	droppedText(channelId, messageId) {
 		const call = this.calls.get(String(messageId));
 		if (!call || call.channelId !== String(channelId)) return;
 		call.dropped = (call.dropped ?? 0) + 1;
 		this.log(
-			`直接呼叫 略过重复的回话 #${call.messageId}（工具已经在这个频道回过）`,
+			`直接呼叫 略过重复的回话 #${call.messageId}（跟工具在这个频道送过的一样）`,
 		);
 	}
 

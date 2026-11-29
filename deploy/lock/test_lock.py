@@ -520,8 +520,16 @@ case "$name" in
   freeze) ln -sfn "releases/$3" "$2/current" ;;
   systemctl) if [ "$1" = is-active ]; then
                case "$*" in *dsh.service*) [ "${DSH_ACTIVE:-1}" = 1 ] || exit 3 ;; esac
-             fi ;;
+             fi
+             # 每次重启 dsh.service 换一个启动识别（InvocationID）。
+             if [ "$*" = "restart dsh.service" ]; then echo $(( $(cat "$FAKE/inv" 2>/dev/null || echo 0) + 1 )) > "$FAKE/inv"; fi
+             if [ "$*" = "show -p InvocationID --value dsh.service" ]; then echo "inv$(cat "$FAKE/inv" 2>/dev/null || echo 0)"; fi ;;
   journalctl) case "${DSH_LOCKED:-1}" in
+                # 同一秒内上一次启动印的「上锁就绪」：照时间（--since）查得到，照这次的启动识别查不到。
+                stale) case "$*" in
+                         *_SYSTEMD_INVOCATION_ID=*) echo "[tools-lock] 已上锁：工作区 group、owner，子程序改道 有，模式夹住 有" ;;
+                         *) echo "[tools-lock] 上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有" ;;
+                       esac ;;
                 1) echo "[tools-lock] 已上锁：工作区 group、owner，子程序改道 有，模式夹住 有"
                    echo "[tools-lock] 上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有" ;;
                 partial) echo "[tools-lock] 已上锁：工作区 group、owner，子程序改道 没有，模式夹住 有"
@@ -643,6 +651,18 @@ class Round1Deploy(unittest.TestCase):
                 self.assertNotEqual(out.returncode, 0, out.stdout)
                 self.assertEqual(os.readlink(self.root / "current"), "releases/old")
                 self.assertIn("上锁就绪", out.stdout)
+
+    def test_switch_only_trusts_this_start(self):
+        # 第 1 轮审查：同一秒内上一次启动印的「上锁就绪」不能算这一次的（要绑这次启动的识别）。
+        (self.root / "releases/new").mkdir()
+        out = self.deploy("switch", DSH_LOCKED="stale")
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertEqual(os.readlink(self.root / "current"), "releases/old")
+        self.assertIn("_SYSTEMD_INVOCATION_ID=inv1", self.log())
+
+    def test_check_only_trusts_this_start(self):
+        out = self.deploy("check", DSH_LOCKED="stale", GUARD_LOG=os.devnull)
+        self.assertNotEqual(out.returncode, 0, out.stdout)
 
     def test_check_needs_every_interceptor(self):
         out = self.deploy("check", DSH_LOCKED="partial", GUARD_LOG=os.devnull)

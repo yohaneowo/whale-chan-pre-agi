@@ -230,6 +230,8 @@ export function socialSendOriginTool(tool, originOf) {
 // 归给谁看「是哪则讯息送出的」：挂了回复就是被回复的那则；没挂回复时，看这次工具执行一开始记下的来源
 // （同一个频道才算）。不看送出时桥接正在跑哪一轮：A 的工具拖到 B 那轮才送出，仍然算 A 的。
 // 没有来源、也没挂回复的送讯不归给任何一则。桥接自己的送讯不经过这里，另外凭 ticket 记帐。
+// onSent(channelId, messageId, sentId, content)：content 是 Discord 回的实际内容（群聊转繁体、遮机密以后的），
+// 桥接拿最后那段文字跟它比，真的重复才略过（#86 第 4 条，第 1 轮审查）。
 export function trackSocialSends(rest, onSent) {
 	return new Proxy(rest, {
 		get(target, key, receiver) {
@@ -248,7 +250,12 @@ export function trackSocialSends(rest, onSent) {
 						: undefined);
 				if (messageId)
 					try {
-						onSent(channelId, messageId, String(result.id));
+						onSent(
+							channelId,
+							messageId,
+							String(result.id),
+							typeof result.content === 'string' ? result.content : '',
+						);
 					} catch {
 						/* 记帐失败不影响已送出的讯息。 */
 					}
@@ -727,6 +734,34 @@ export function foldSocialReply(events, promptSeq) {
 		}
 	}
 	return { text, reasonKind, errorMessage };
+}
+
+// ---- 工具已经回过，最后那段是不是重复（#86 第 4 条，第 1 轮审查） ----
+// 以前只要工具（discord_send_message、Krita、问大小姐）在这个频道回过这则，桥接就略过她最后那段文字；
+// 工具只是贴了附件、或去问大小姐的时候，她真正的结论就被吞掉了。现在只略过「工具已经说过的」：
+// 去掉空白、标点、符号、@ 与自订表情以后，最后那段整段包含在工具送过的某一则里，或它的字（两两一组）
+// 九成以上都在工具送过的字里。没有字（只剩标点表情）也算重复。工具没送过字：不算重复。
+const plainText = (text) =>
+	String(text ?? '')
+		.normalize('NFKC')
+		.toLowerCase()
+		.replace(/<a?:\w+:\d+>|<[@#][!&]?\d+>/gu, '')
+		.replace(/[\p{P}\p{S}\p{Z}\s]/gu, '');
+const pairs = (text) => {
+	const chars = [...text];
+	if (chars.length < 2) return chars;
+	return chars.slice(1).map((char, index) => chars[index] + char);
+};
+export function repeatsToolText(text, sent) {
+	const earlier = (Array.isArray(sent) ? sent : []).map(plainText);
+	if (!earlier.length) return false;
+	const mine = plainText(text);
+	if (!mine) return true;
+	if (earlier.some((row) => row && row.includes(mine))) return true;
+	const known = new Set(earlier.flatMap(pairs));
+	const own = pairs(mine);
+	if (own.length < 4) return false;
+	return own.filter((pair) => known.has(pair)).length / own.length >= 0.9;
 }
 
 // ---- 送答前核对的 Discord 查询（#86 第 3 条） ----

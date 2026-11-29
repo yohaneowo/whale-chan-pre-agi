@@ -1580,27 +1580,44 @@ test('补的那句送出时才被拒（原讯息不在）：结果记成撤回�
 
 // #86 第 4 条：她先用 discord_send_message 在这个频道附档回了一则，回合最后又照常回一段文字，桥接把那段也送出
 // （2026-11-29 算数那则：「算好了…檔案在這 拿去」后面又多一句「已將結果寫進檔案並傳送給你了～」）。
-test('#86 第 4 条：工具已经在这个频道回过这则呼叫：桥接问得到，最后那段文字略过（只记一行，不写内文）', async (t) => {
+// 第 1 轮审查：只要工具送过就略过，会把她真正的结论吞掉（工具只贴了附件、或去问大小姐）。所以记帐要记下工具实际送出的字，
+// 桥接拿最后那段跟它比，真的重复才略过（比对在 turn-guard 的 repeatsToolText）。
+test('#86 第 4 条：工具在这个频道送过的字记在那则呼叫名下（别的频道的不算），略过时只记一行、不写内文', async (t) => {
 	const f = await fixture(t);
 	const logs = [];
 	f.participation.log = (text) => logs.push(text);
 	const channel = f.participation.channel('room');
 	const call = f.participation.openCall(channel, '42', async () => {});
-	assert.equal(f.participation.answeredByTool('room', '42'), false);
-	f.participation.recordToolMessage('other-room', '42');
 	assert.equal(
-		f.participation.answeredByTool('room', '42'),
-		false,
+		f.participation.toolTexts('room', '42'),
+		undefined,
+		'工具还没送过',
+	);
+	f.participation.recordToolMessage('other-room', '42', '900', '别的频道');
+	assert.equal(
+		f.participation.toolTexts('room', '42'),
+		undefined,
 		'工具送到别的频道的不算',
 	);
-	f.participation.recordToolMessage('room', '42');
-	assert.equal(f.participation.answeredByTool('room', '42'), true);
+	f.participation.recordToolMessage(
+		'room',
+		'42',
+		'901',
+		'算好了，檔案在這 拿去',
+	);
+	f.participation.recordToolMessage('room', '42', '902');
+	assert.deepEqual(f.participation.toolTexts('room', '42'), [
+		'算好了，檔案在這 拿去',
+		'',
+	]);
+	assert.equal(call.tool, 2);
 	f.participation.droppedText('room', '42');
 	assert.equal(call.dropped, 1);
 	assert.ok(
 		logs.some((line) => /略过重复的回话 #42/.test(line)),
 		'记一行（只有讯息编号）',
 	);
+	assert.ok(!logs.some((line) => line.includes('算好了')), '不写内文');
 	f.participation.closeCall(call);
-	assert.equal(f.participation.answeredByTool('room', '42'), false);
+	assert.equal(f.participation.toolTexts('room', '42'), undefined);
 });

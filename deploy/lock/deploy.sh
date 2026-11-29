@@ -199,9 +199,17 @@ prepare() {
   echo "prepare 完成（复原纪录留在 $STATE/undo.log，要撤掉整个 prepare 用 rollback.sh）。核对上面之后才跑 switch。"
 }
 
-# 这次启动以后，日志里有没有「上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有」。
+# 这一次启动（systemd 的启动识别 InvocationID）的日志。第 1 轮审查：以前照时间（--since）查，
+# 同一秒内上一次启动印的「上锁就绪」也会被算进来；改成只看这一次启动自己印的。
+started_log() {
+  [ -n "$1" ] || return 1
+  $JOURNALCTL "_SYSTEMD_INVOCATION_ID=$1" -o cat --no-pager 2>/dev/null
+}
+invocation() { $SYSTEMCTL show -p InvocationID --value dsh.service 2>/dev/null; }
+
+# 这次启动的日志里有没有「上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有」。
 ready() {
-  $JOURNALCTL -u dsh.service --since "$1" -o cat --no-pager 2>/dev/null | grep -a -q -F '[tools-lock] 上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有'
+  started_log "$1" | grep -a -q -F '[tools-lock] 上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有'
 }
 
 switch() {
@@ -218,17 +226,21 @@ switch() {
   date -u
   undo_push "$FREEZE select '$ROOT' '$OLD' && $SYSTEMCTL restart dsh.service && sleep 5 && $SYSTEMCTL is-active dsh.service"
   $FREEZE select "$ROOT" "$NEW"
-  local since; since=$(date '+%Y-%m-%d %H:%M:%S')
+  local before; before=$(invocation)
   $SYSTEMCTL restart dsh.service
-  # 等它起来、而且日志里有「上锁就绪」（三道关键拦截都接上）；等不到、或印的是「上锁不完整」就复原
+  # 等它起来、而且这一次启动的日志里有「上锁就绪」（三道关键拦截都接上）；等不到、或印的是「上锁不完整」就复原
   # （切回旧 release、再重启）。#86 第 11 条：以前只看「已上锁」，拦截没接上也会印那一行。
-  local i ok=0
+  # 第 1 轮审查：只认这次重启的启动识别（跟重启前的不一样才算），不照时间查。
+  local i ok=0 inv=
   for (( i=0; i<WAIT_SECS; i+=3 )); do
-    if $SYSTEMCTL is-active -q dsh.service && ready "$since"; then
-      ok=1; break
-    fi
-    if $JOURNALCTL -u dsh.service --since "$since" -o cat --no-pager 2>/dev/null | grep -a -q '\[tools-lock\] 上锁不完整'; then
-      break
+    inv=$(invocation)
+    if [ -n "$inv" ] && [ "$inv" != "$before" ]; then
+      if $SYSTEMCTL is-active -q dsh.service && ready "$inv"; then
+        ok=1; break
+      fi
+      if started_log "$inv" | grep -a -q '\[tools-lock\] 上锁不完整'; then
+        break
+      fi
     fi
     sleep 3
   done
@@ -246,8 +258,9 @@ check() {
   $SYSTEMCTL show -p NRestarts -p MemoryCurrent dsh.service
   $SYSTEMCTL show -p MemoryMax -p MemoryHigh -p CPUQuotaPerSecUSec -p TasksMax "$NAME.slice"
   local since; since=$($SYSTEMCTL show -p ActiveEnterTimestamp --value dsh.service)
-  echo "--- 上锁的日志"
-  $JOURNALCTL -u dsh.service --since "$since" -o cat --no-pager | grep -a '\[tools-lock\]' | tail -5 || true
+  local inv; inv=$(invocation)
+  echo "--- 上锁的日志（这一次启动 $inv）"
+  started_log "$inv" | grep -a '\[tools-lock\]' | tail -5 || true
   echo "--- 警告与错误（前 10 行）"
   $JOURNALCTL -u dsh.service --since "$since" -p warning -o cat --no-pager | head -10 || true
   echo "--- dsh 的群组"
@@ -256,7 +269,7 @@ check() {
   $JOURNALCTL --since "$since" -o cat --no-pager -u "$NAME-*@*" -p warning | tail -5 || true
   guard
   # #86 第 11 条：三道关键拦截都接上（日志有「上锁就绪」）才算通过。
-  ready "$since" || { echo "日志里没有「上锁就绪」：关键拦截没有全部接上"; exit 6; }
+  ready "$inv" || { echo "这一次启动的日志里没有「上锁就绪」：关键拦截没有全部接上"; exit 6; }
   echo "上锁就绪"
 }
 

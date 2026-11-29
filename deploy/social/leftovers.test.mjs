@@ -67,41 +67,203 @@ test('#86 第 3 条：被限流（429）而且期限内等得及：照 Discord �
 });
 
 // ---- 第 8 条：discord_list_channels 在群聊只列这里的人看得到的频道 ----
-test('#86 第 8 条：群聊列频道只列公开的与这个频道；分类只在底下有列出来的频道时才列；私讯（主人）列全部', async () => {
+// 第 1 轮审查：可见性要用「当次 REST」拿到的服务器（@everyone 的权限）与频道权限覆写逐个核对，不能用旧快取放行
+// （频道刚改成不公开、同时改了主题：REST 回的已经是新主题，闸道事件还没到，快取还说公开）；
+// 分类要自己验证：不公开的分类不能因为底下有公开的子频道就露出名字。
+const VIEW = 1n << 10n;
+const HISTORY = 1n << 16n;
+const GUILD = '900000001';
+const freshGuild = {
+	id: GUILD,
+	roles: [{ id: GUILD, permissions: String(VIEW | HISTORY) }],
+};
+const hidden = [{ id: GUILD, type: 0, allow: '0', deny: String(VIEW) }];
+const shown = [
+	{ id: GUILD, type: 0, allow: String(VIEW | HISTORY), deny: '0' },
+];
+const channelRows = () => [
+	{
+		id: '10',
+		name: 'Text channels',
+		type: 4,
+		parent_id: null,
+		permission_overwrites: [],
+	},
+	{
+		id: '11',
+		name: 'general',
+		type: 0,
+		parent_id: '10',
+		topic: '大家聊天',
+		permission_overwrites: [],
+	},
+	{
+		id: '12',
+		name: 'here',
+		type: 0,
+		parent_id: '10',
+		topic: '魚缸',
+		permission_overwrites: hidden,
+	},
+	{
+		id: '13',
+		name: 'staff-only',
+		type: 0,
+		parent_id: '20',
+		topic: '管理員討論停權名單',
+		permission_overwrites: hidden,
+	},
+	{
+		id: '20',
+		name: '管理區',
+		type: 4,
+		parent_id: null,
+		permission_overwrites: hidden,
+	},
+	// 不公开的分类底下有一个自己开放给大家的频道：频道可以列，分类名字不行。
+	{
+		id: '30',
+		name: '秘密分類',
+		type: 4,
+		parent_id: null,
+		permission_overwrites: hidden,
+	},
+	{
+		id: '31',
+		name: 'open-in-secret',
+		type: 0,
+		parent_id: '30',
+		permission_overwrites: shown,
+	},
+	// 刚改成不公开、主题也改了（REST 回的是新的）；闸道事件还没到，快取还说它公开。
+	{
+		id: '14',
+		name: 'just-hidden',
+		type: 0,
+		parent_id: '10',
+		topic: '剛改成私密的新主題',
+		permission_overwrites: hidden,
+	},
+];
+
+test('#86 第 8 条：群聊列频道只列公开的与这个频道（用当次 REST 的权限核对）；私讯（主人）列全部', async () => {
 	const { listableChannels } = await import('./privacy-gate.mjs');
-	const rows = [
-		{ id: '10', name: 'Text channels', type: 4, parent_id: null },
-		{ id: '11', name: 'general', type: 0, parent_id: '10', topic: '大家聊天' },
-		{ id: '12', name: 'here', type: 0, parent_id: '10', topic: '魚缸' },
-		{
-			id: '13',
-			name: 'staff-only',
-			type: 0,
-			parent_id: '20',
-			topic: '管理員討論停權名單',
-		},
-		{ id: '20', name: '管理區', type: 4, parent_id: null },
-	];
-	const isPublic = (id) => id === '11';
-	const group = listableChannels(rows, { isPublic, current: '12' });
+	const rows = channelRows();
+	// 旧快取说全部公开：不能拿来放行。
+	const group = listableChannels(rows, {
+		guild: freshGuild,
+		current: '12',
+		isPublic: () => true,
+	});
 	assert.deepEqual(
 		group.map((row) => row.id),
-		['10', '11', '12'],
+		['10', '11', '12', '31'],
 	);
-	assert.ok(
-		!JSON.stringify(group).includes('staff-only') &&
-			!JSON.stringify(group).includes('停權') &&
-			!JSON.stringify(group).includes('管理區'),
-		'不公开的频道名字、主题、只有它的分类都不能出现',
-	);
+	const text = JSON.stringify(group);
+	for (const secret of [
+		'staff-only',
+		'停權',
+		'管理區',
+		'秘密分類',
+		'剛改成私密',
+		'just-hidden',
+	])
+		assert.ok(!text.includes(secret), `不公开的「${secret}」不能出现`);
 	assert.equal(
-		listableChannels(rows, { isPublic, current: '12', full: true }).length,
-		5,
+		listableChannels(rows, { guild: freshGuild, current: '12', full: true })
+			.length,
+		rows.length,
 		'主人私讯列全部',
 	);
 	assert.deepEqual(
-		listableChannels(rows, { isPublic: () => false }).map((row) => row.id),
-		[],
-		'可见性还不知道（都当不公开）、也不在任何频道：什么都不列',
+		listableChannels(rows, { current: '12', isPublic: () => true }).map(
+			(row) => row.id,
+		),
+		['12'],
+		'这次问不到服务器（没有当次的权限）：只列现在这个频道，不靠快取',
+	);
+	assert.deepEqual(
+		listableChannels(rows, {
+			guild: { ...freshGuild, id: '999999999' },
+			current: '12',
+		}).map((row) => row.id),
+		['12'],
+		'问到的是别的服务器：不算',
+	);
+});
+
+test('#86 第 8 条：当次 REST 跟可见性快取对不上（权限刚改、闸道事件还没到）就作废那个服务器的快取', async () => {
+	const { staleVisibility } = await import('./privacy-gate.mjs');
+	const rows = channelRows();
+	assert.equal(
+		staleVisibility(rows, {
+			guild: freshGuild,
+			isPublic: (id) => ['11', '14', '31'].includes(id),
+		}),
+		true,
+		'快取说 14 公开，当次说不公开',
+	);
+	assert.equal(
+		staleVisibility(rows, {
+			guild: freshGuild,
+			isPublic: (id) => ['11', '31'].includes(id),
+		}),
+		false,
+	);
+});
+
+// ---- 第 4 条（第 1 轮审查）：工具贴了附件或发问以后，她真正的结论不能被吞掉；只略过真的重复 ----
+test('#86 第 4 条：工具送到频道的讯息，把 Discord 回的内容交给记帐（判断最后那段是不是重复用）', async () => {
+	const { trackSocialSends } = await import('./turn-guard.mjs');
+	const seen = [];
+	const rest = trackSocialSends(
+		{
+			request: async (_method, _path, body) => ({
+				id: '555',
+				content: body?.content ?? '',
+			}),
+		},
+		(...args) => seen.push(args),
+	);
+	await rest.request('POST', '/channels/77/messages', {
+		content: '算好了，檔案在這',
+		message_reference: { message_id: '4200000000000000042' },
+	});
+	assert.deepEqual(seen, [
+		['77', '4200000000000000042', '555', '算好了，檔案在這'],
+	]);
+});
+
+test('#86 第 4 条：最后那段跟工具送过的一样才略过；有新内容（结论）照送', async () => {
+	const { repeatsToolText } = await import('./turn-guard.mjs');
+	const sent = ['算好了：總共 1,234 元，檔案在這 拿去'];
+	assert.equal(
+		repeatsToolText('算好了：總共 1,234 元，檔案在這 拿去', sent),
+		true,
+	);
+	assert.equal(
+		repeatsToolText('算好了 總共1234元 檔案在這拿去！', sent),
+		true,
+		'只差标点空白',
+	);
+	assert.equal(repeatsToolText('總共 1,234 元', sent), true, '是送过的一部分');
+	assert.equal(repeatsToolText('', sent), true, '没有字');
+	assert.equal(
+		repeatsToolText('所以結論是：這個月超支了 200 元，下個月少買點零食', sent),
+		false,
+		'新的结论',
+	);
+	// 工具只是贴了附件（文字只有档名）或去问大小姐：她最后说的结论要照送。
+	assert.equal(
+		repeatsToolText('那隻是柴犬，不是狐狸，我剛剛看錯了', [
+			'<@1565256739425751070> 這是什麼狗',
+		]),
+		false,
+	);
+	assert.equal(repeatsToolText('結果在這：答案是 42', ['']), false);
+	assert.equal(
+		repeatsToolText('結果在這：答案是 42', []),
+		false,
+		'工具没送过字',
 	);
 });

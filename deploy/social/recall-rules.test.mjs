@@ -966,6 +966,60 @@ test('频道可见性（#86 第 6 条）：查询绑版本，变动以前发出�
 	);
 });
 
+test('频道可见性（#86 第 6 条，第 1 轮审查）：先发的查询晚回来 404，不能抹掉后发的查询问到的结果', async () => {
+	const VIEW = 1n << 10n;
+	const HISTORY = 1n << 16n;
+	let reject404;
+	let asks = 0;
+	const visibility = new ChannelVisibility(async (path) => {
+		if (path === '/guilds/90000')
+			return {
+				id: '90000',
+				roles: [{ id: '90000', permissions: String(VIEW | HISTORY) }],
+			};
+		if (path === '/guilds/90000/channels')
+			return [{ id: '11111', name: 'a-room', permission_overwrites: [] }];
+		if (path === '/channels/77777') {
+			asks++;
+			// 第一次问：卡住，之后才回 404（那时的旧答案）。
+			if (asks === 1)
+				return new Promise((_resolve, reject) => {
+					reject404 = () =>
+						reject(new Error('discord REST 404 {"code": 10003}'));
+				});
+			return {
+				id: '77777',
+				guild_id: '90000',
+				type: 11,
+				parent_id: '11111',
+				name: 'thread-3',
+			};
+		}
+		throw new Error('500');
+	});
+	await visibility.warm('90000');
+	const old = visibility.warmChannel('77777');
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	// 这段时间有变动（重连），再问一次：讨论串还在。
+	visibility.observe({ t: 'GUILD_CREATE', d: { id: '90000' } });
+	await visibility.warm('90000');
+	await visibility.warmChannel('77777');
+	assert.equal(
+		visibility.isPublic('77777'),
+		true,
+		'（前提）后发的查询问到还在',
+	);
+	// 先发的那次这时才回来 404。
+	reject404();
+	await old;
+	assert.equal(
+		visibility.removed.has('77777'),
+		false,
+		'旧的 404 不能把讨论串记成删掉',
+	);
+	assert.equal(visibility.isPublic('77777'), true, '后发的结果要留着');
+});
+
 test('行为规则写着 keeper 的几条，用她的口吻', () => {
 	for (const rule of [
 		'記得不等於要說',

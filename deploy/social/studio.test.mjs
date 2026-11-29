@@ -1787,7 +1787,12 @@ test('#86 第 5 条：期限到了还没交付，但画室有画到一半的版�
 			notes.push([item.messageId, text, image?.data?.toString()]),
 		latest: (item) =>
 			item.messageId === ids(101)
-				? { job: 'work-' + 'a'.repeat(24), revision: 'rev-1', data: png }
+				? {
+						job: 'work-' + 'a'.repeat(24),
+						revision: 'rev-1',
+						data: png,
+						at: Date.now(),
+					}
 				: undefined,
 		timer: timers.timer,
 		deadlineMs: 600_000,
@@ -1812,6 +1817,89 @@ test('#86 第 5 条：期限到了还没交付，但画室有画到一半的版�
 	await flush(30);
 	await studio.idle;
 	assert.deepEqual(notes.at(-1), [ids(102), STUDIO_TEXT.timeout, undefined]);
+});
+
+// 第 1 轮审查：期限到时交「目前的版本」，不能重贴同一版（中途的进度已经贴过这一版），
+// 也不能交旧稿（预览以后又画过、或是这则以前那次画的）。
+test('#86 第 5 条：期限到时，已经贴过的那一版不再贴；预览以后又画过的、这次开始画以前的旧稿都不交', async () => {
+	const { Studio, STUDIO_TEXT } = await import('./studio.mjs');
+	const notes = [];
+	const timers = manualTimers();
+	const png = Buffer.from('PNG-latest');
+	let released;
+	const versions = {
+		[ids(101)]: () => ({
+			job: 'work-' + 'a'.repeat(24),
+			revision: 'rev-1',
+			data: png,
+			at: Date.now(),
+			posted: true,
+		}),
+		[ids(102)]: () => ({
+			job: 'work-' + 'b'.repeat(24),
+			revision: 'rev-1',
+			data: png,
+			at: Date.now(),
+			stale: true,
+		}),
+		[ids(103)]: () => ({
+			job: 'work-' + 'c'.repeat(24),
+			revision: 'rev-1',
+			data: png,
+			at: Date.now() - 3_600_000,
+		}),
+		[ids(104)]: () => ({
+			job: 'work-' + 'd'.repeat(24),
+			revision: 'rev-1',
+			data: png,
+		}),
+	};
+	const studio = new Studio({
+		run: () =>
+			new Promise((resolve) => {
+				released = resolve;
+			}),
+		notify: async (item, text, _signal, image) =>
+			notes.push([item.messageId, text, image?.data?.toString()]),
+		latest: (item) => versions[item.messageId]?.(),
+		timer: timers.timer,
+		deadlineMs: 600_000,
+		graceMs: 30_000,
+		log: () => {},
+	});
+	const timeout = async (n, delivered) => {
+		studio.request(job(n));
+		await flush(30);
+		timers.fire(600_000);
+		await flush();
+		released({ delivered, status: 'cancelled' });
+		await flush(30);
+		await studio.idle;
+	};
+	await timeout(1, 'preview');
+	assert.deepEqual(
+		notes.at(-1),
+		[ids(101), STUDIO_TEXT.partial, undefined],
+		'这一版中途已经贴过：只说一句，不再贴同一张',
+	);
+	await timeout(2, 'none');
+	assert.deepEqual(
+		notes.at(-1),
+		[ids(102), STUDIO_TEXT.timeout, undefined],
+		'预览以后又画过：那张是旧稿，不交',
+	);
+	await timeout(3, 'none');
+	assert.deepEqual(
+		notes.at(-1),
+		[ids(103), STUDIO_TEXT.timeout, undefined],
+		'这次开始画以前的版本：不交',
+	);
+	await timeout(4, 'none');
+	assert.deepEqual(
+		notes.at(-1),
+		[ids(104), STUDIO_TEXT.timeout, undefined],
+		'不知道是什么时候的版本：不交',
+	);
 });
 
 test('#86 第 5 条：画了一段时间以后，Krita 的工具结果附上「画室时间」提示，叫她别重开画布、尽快交', async () => {

@@ -167,6 +167,12 @@ check(
 				problems.push(
 					`画了 4 分多钟：中途应该只贴 1 张进度，实际 ${progress} 张`,
 				);
+			// 第 1 轮审查：贴过的那一版要记下来（期限到时画室不再贴同一张）。
+			const { kritaLatest } = await load(social, 'krita-tools.mjs');
+			if (kritaLatest?.(runtime, source.messageId)?.posted !== true)
+				problems.push(
+					'中途贴过进度的那一版没有记成「贴过了」（期限到会再贴一次）',
+				);
 			await run('deliver');
 			if (rest.posted.length !== progress + 1)
 				problems.push('最后的成品没有贴出去');
@@ -220,6 +226,47 @@ check(
 			if (!best?.data?.equals?.(PNG) || best.job !== work(2))
 				problems.push('没有记下目前画到的版本（期限到时拿不出来交）');
 		}
+		return problems;
+	},
+);
+
+check(
+	'第 5 条（第 1 轮审查）：记下的版本带时间；之后又画过（paint 等），那一版标成旧稿',
+	async () => {
+		const problems = [];
+		const krita = await load(social, 'krita-tools.mjs');
+		const rest = fakeRest();
+		const { runtime, agent, source } = fakeRuntime({ discordRest: rest });
+		const tool = krita
+			.kritaTools(runtime, {
+				call: async (_socket, data) =>
+					data.cancel
+						? {}
+						: data.args?.action === 'paint'
+							? { ok: true, data: { job: work(3) } }
+							: {
+									ok: true,
+									png: PNG.toString('base64'),
+									job: work(3),
+									revision: 'rev-3',
+								},
+			})
+			.find((row) => row.name === 'krita_batch');
+		const before = Date.now();
+		await tool.execute({ action: 'deliver', job: work(3) }, { agent });
+		const best = krita.kritaLatest?.(runtime, source.messageId);
+		if (!best?.data?.equals?.(PNG)) problems.push('（前提）没有记下版本');
+		else {
+			if (!(best.at >= before))
+				problems.push('记下的版本没有时间（分不出是不是这次画的）');
+			if (best.stale) problems.push('刚画好的版本不该是旧稿');
+		}
+		await tool.execute(
+			{ action: 'paint', job: work(3), commands: [] },
+			{ agent },
+		);
+		if (krita.kritaLatest?.(runtime, source.messageId)?.stale !== true)
+			problems.push('预览以后又画过，记下的那版没有标成旧稿（期限到会交旧稿）');
 		return problems;
 	},
 );
@@ -340,9 +387,9 @@ check(
 	},
 );
 
-// ---- 第 4 条：工具已经回过，不再多一句 ----
+// ---- 第 4 条：工具已经回过，不再多一句（第 1 轮审查：只略过真的重复，结论照送） ----
 check(
-	'第 4 条：在这个频道用 discord_send_message 回过了，桥接略过最后那段文字',
+	'第 4 条：工具在这个频道回过：最后那段跟工具送过的字一样才略过，有新内容（结论）照送',
 	async () => {
 		const problems = [];
 		const source = readFileSync(path.join(plugin, 'index.js'), 'utf8');
@@ -351,19 +398,38 @@ check(
 		);
 		const send = source.indexOf('if (prepared.text.trim()) {', loop);
 		const between = loop >= 0 && send > loop ? source.slice(loop, send) : '';
+		if (/participation\.answeredByTool/.test(between))
+			problems.push('桥接只要工具送过就略过最后那段文字（结论会被吞掉）');
 		if (
-			!/participation\.answeredByTool\??\.?\(message\.channel_id, message\.id\)[\s\S]*continue;/.test(
+			!/participation\.toolTexts\?\.\(message\.channel_id, message\.id\)/.test(
 				between,
+			) ||
+			!/socialRepeatsToolText\(prepared\.text, /.test(between)
+		)
+			problems.push('桥接没有拿最后那段跟工具送过的字比');
+		if (
+			!source.includes(
+				'participation.recordToolMessage(channelId, messageId, sentId, content)',
 			)
 		)
-			problems.push('桥接送文字之前没有看「工具是不是已经在这个频道回过」');
+			problems.push('记帐没有记下工具送出的字');
 		const { NaturalParticipation } = await load(
 			plugin,
 			'natural-participation.mjs',
 		);
-		if (typeof NaturalParticipation.prototype.answeredByTool !== 'function')
-			problems.push('natural-participation 没有 answeredByTool');
-		// 工具结果要告诉她：这则就是她这轮的回覆。
+		if (typeof NaturalParticipation.prototype.toolTexts !== 'function')
+			problems.push('natural-participation 没有 toolTexts');
+		const bridge = await load(social, 'bridge.mjs');
+		const repeats = bridge.socialRepeatsToolText;
+		if (typeof repeats !== 'function')
+			problems.push('bridge 没有转出 socialRepeatsToolText');
+		else {
+			if (repeats('所以結論是：這個月超支 200 元', ['算好了，檔案在這 拿去']))
+				problems.push('有新内容的结论被当成重复');
+			if (!repeats('算好了 檔案在這拿去', ['算好了，檔案在這 拿去']))
+				problems.push('一模一样的那句没被当成重复');
+		}
+		// 工具结果要告诉她：这则就是她这轮的回覆（没有新的话就不用再回）。
 		const { discordTools } = await load(social, 'discord-tools.mjs');
 		const base = mkdtempSync(path.join(tmpdir(), 'leftovers-send-'));
 		try {
@@ -386,8 +452,16 @@ check(
 				{ agent },
 			);
 			if (!out.ok) problems.push('（前提）送讯失败：' + out.message);
-			else if (!/不用再另外回文字/.test(out.message))
-				problems.push('工具结果没告诉她「这则就是你这轮的回覆，不用再回文字」');
+			else {
+				if (!/沒有新的話就不用再回文字/.test(out.message))
+					problems.push(
+						'工具结果没告诉她「这则就是你这轮的回覆，没有新的话不用再回」',
+					);
+				if (/再回的文字不會送出/.test(out.message))
+					problems.push(
+						'工具结果还说「再回的文字不会送出」（有新内容其实会送）',
+					);
+			}
 		} finally {
 			rmSync(base, { recursive: true, force: true });
 		}
@@ -395,118 +469,258 @@ check(
 	},
 );
 
-// ---- 第 7 条：问大小姐只收这次发问的回覆 ----
+// ---- 第 7 条：问大小姐只收这次发问的回覆（第 1 轮审查：回答要明确绑在这次发问上） ----
+const SPACE = '1565277372129747048'; // 「大小姐的小天地」
+const THREAD = '4100000000000000000';
+const ASK = '4000000000000000000';
+// 假 Discord：发问、建讨论串、读讯息；每个情境给不同的「她之后说的话」。
+function ojouRest({ thread, answers }) {
+	const asked = [];
+	return {
+		asked,
+		request: async (method, route, _body, form) => {
+			asked.push(`${method} ${route}`);
+			if (method === 'GET' && route === '/users/@me') return { id: BOT };
+			if (method === 'POST' && route === `/channels/${SPACE}/threads`) {
+				if (!thread) throw new Error('discord REST 403 Missing Permissions');
+				return {
+					id: THREAD,
+					parent_id: SPACE,
+					type: 11,
+					owner_id: BOT,
+					guild_id: GUILD,
+				};
+			}
+			if (method === 'DELETE') return {};
+			if (method === 'POST') {
+				const channel = /^\/channels\/(\d+)\/messages$/.exec(route)?.[1];
+				return {
+					id: ASK,
+					channel_id: channel,
+					content: JSON.parse(String(form?.get?.('payload_json') ?? '{}'))
+						.content,
+				};
+			}
+			const read = /^\/channels\/(\d+)\/messages\?after=/.exec(route)?.[1];
+			if (method === 'GET' && read) return answers[read] ?? [];
+			return [];
+		},
+	};
+}
+const her = (n, channel, content, ref) => ({
+	id: String(BigInt(ASK) + BigInt(n)),
+	channel_id: channel,
+	author: { id: OJOUSAMA },
+	content,
+	...(ref
+		? { message_reference: { message_id: ref, channel_id: channel } }
+		: {}),
+});
 check(
-	'第 7 条：不公开的频道问大小姐：只收紧接着发问的回覆，有人插话以后的不收；也不能到别的频道问',
+	'第 7 条：问大小姐的回答要绑在这次发问上（挂回覆、或这次发问专用的讨论串）；绑不上就当她还没回',
 	async () => {
 		const problems = [];
 		const { discordTools } = await load(social, 'discord-tools.mjs');
 		const base = mkdtempSync(path.join(tmpdir(), 'leftovers-ojou-'));
+		// 等她回答要好几轮 3 秒：时钟换成假的（每次 sleep 就往前拨），不用真的等。
+		let now = Date.now();
+		const realSetTimeout = globalThis.setTimeout;
+		mock.method(Date, 'now', () => now);
+		mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+			now += Number(ms) || 0;
+			return realSetTimeout(fn, 0, ...args);
+		});
 		try {
-			const rest = fakeRest();
-			let ask;
-			rest.request = async (method, route, body, form) => {
-				if (method === 'GET' && route === '/users/@me') return { id: BOT };
-				if (method === 'POST') {
-					ask = '4000000000000000000';
-					return {
-						id: ask,
-						content: JSON.parse(String(form?.get?.('payload_json') ?? '{}'))
-							.content,
-					};
-				}
-				if (
-					method === 'GET' &&
-					route.startsWith(`/channels/${CHANNEL}/messages?after=`)
-				)
-					return [
-						{
-							id: '4000000000000000003',
-							author: { id: OJOUSAMA },
-							content: 'PRIVATE-later-unrelated',
-						},
-						{
-							id: '4000000000000000002',
-							author: { id: FRIEND },
-							content: 'PRIVATE-human',
-						},
-						{
-							id: '4000000000000000001',
-							author: { id: OJOUSAMA },
-							content: '那是一隻柴犬',
-						},
-					];
-				return [];
+			const ask = async (rest, args) => {
+				const { runtime, agent } = fakeRuntime({
+					root: path.join(base, 'home', 'social-runtime'),
+					groupRoot: path.join(base, 'srv', 'discord'),
+					discordRest: rest,
+					visibility: {
+						warm: async () => {},
+						warmChannel: async () => {},
+						// 快取（可能是旧的）说她的小天地是公开的：不能因为这样就放宽。
+						isPublic: () => true,
+					},
+				});
+				mkdirSync(runtime.root, { recursive: true });
+				mkdirSync(runtime.groupRoot, { recursive: true });
+				const image = path.join(runtime.groupRoot, 'dog.png');
+				writeFileSync(image, PNG);
+				const tool = discordTools(runtime, async (text) => text).find(
+					(row) => row.name === 'discord_ask_ojousama',
+				);
+				return tool.execute(
+					{ image, question: '這是什麼狗', ...args },
+					{ agent },
+				);
 			};
-			const { runtime, agent } = fakeRuntime({
-				root: path.join(base, 'home', 'social-runtime'),
-				groupRoot: path.join(base, 'srv', 'discord'),
-				discordRest: rest,
-				visibility: { warmChannel: async () => {}, isPublic: () => false },
-			});
-			mkdirSync(runtime.root, { recursive: true });
-			mkdirSync(runtime.groupRoot, { recursive: true });
-			const image = path.join(runtime.groupRoot, 'dog.png');
-			writeFileSync(image, PNG);
-			const tool = discordTools(runtime, async (text) => text).find(
-				(row) => row.name === 'discord_ask_ojousama',
-			);
-			const out = await tool.execute(
-				{ image, question: '這是什麼狗', channel_id: CHANNEL },
-				{ agent },
-			);
-			if (!out.ok) problems.push('（前提）问大小姐失败：' + out.message);
-			else {
-				if (!out.message.includes('柴犬'))
-					problems.push('（前提）没收到她的回答');
-				if (out.message.includes('PRIVATE'))
+			// 1. 在群聊问（问到她的小天地）、建不了讨论串：她接着在聊别的私事（没挂回覆）。不能转给群聊。
+			{
+				const rest = ojouRest({
+					thread: false,
+					answers: { [SPACE]: [her(1, SPACE, 'PRIVATE-other-topic')] },
+				});
+				const out = await ask(rest, {});
+				if (!out.ok) problems.push('（前提 1）问大小姐失败：' + out.message);
+				else {
+					if (out.message.includes('PRIVATE'))
+						problems.push(
+							'跨频道问：她没挂回覆、在聊别的私事，原文被转给了群聊',
+						);
+					if (!/大小姐還沒回|大小姐还没回/.test(out.message))
+						problems.push('绑不上时没有告诉她「大小姐还没回」');
+				}
+			}
+			// 2. 同上，但她挂了回覆指着这次发问：只收那一则。
+			{
+				const rest = ojouRest({
+					thread: false,
+					answers: {
+						[SPACE]: [
+							her(2, SPACE, 'PRIVATE-other-topic'),
+							her(1, SPACE, '那是一隻柴犬', ASK),
+						],
+					},
+				});
+				const out = await ask(rest, {});
+				if (!out.ok || !out.message.includes('柴犬'))
+					problems.push('跨频道问：她挂回覆回答了，却没收到');
+				if (out.message?.includes('PRIVATE'))
+					problems.push('跨频道问：挂回覆的以外，没挂回覆的私事也收进来了');
+			}
+			// 3. 建得了讨论串：发问发在讨论串里，她在讨论串里说的才收；频道里别的话不读也不收。
+			{
+				const rest = ojouRest({
+					thread: true,
+					answers: {
+						[THREAD]: [her(1, THREAD, '是柴犬喔')],
+						[SPACE]: [her(2, SPACE, 'PRIVATE-in-channel')],
+					},
+				});
+				const out = await ask(rest, {});
+				if (!out.ok || !out.message.includes('柴犬'))
 					problems.push(
-						'不公开的频道里，收进了跟这次发问无关的讯息（有人插话以后她说的）',
+						'讨论串里她回答了，却没收到：' + String(out.message ?? ''),
+					);
+				if (out.message?.includes('PRIVATE'))
+					problems.push('讨论串以外、频道里的话被收进来了');
+				if (!rest.asked.includes(`POST /channels/${THREAD}/messages`))
+					problems.push('发问没有发在这次建的讨论串里');
+			}
+			// 4. 讨论串读回来的讯息说是别的频道的（来源对不上）：不收。
+			{
+				const rest = ojouRest({
+					thread: true,
+					answers: { [THREAD]: [her(1, SPACE, 'PRIVATE-wrong-source')] },
+				});
+				const out = await ask(rest, {});
+				if (out.message?.includes('PRIVATE'))
+					problems.push('读回来的讯息来源不是这次发问的地方，还是收了');
+			}
+			// 5. 在现在这个频道问（来源＝去向，大家都看到了）：她直接说的照收。
+			{
+				const rest = ojouRest({
+					thread: false,
+					answers: { [CHANNEL]: [her(1, CHANNEL, '那是一隻柴犬')] },
+				});
+				const out = await ask(rest, { channel_id: CHANNEL });
+				if (!out.ok || !out.message.includes('柴犬'))
+					problems.push(
+						'在这个频道问，她的回答没收到：' + String(out.message ?? ''),
 					);
 			}
-			const elsewhere = await tool.execute(
-				{ image, question: '這是什麼狗', channel_id: OTHER },
-				{ agent },
-			);
+			// 6. 别的频道（不是这里也不是她的小天地）：不能问。
+			const elsewhere = await ask(ojouRest({ thread: false, answers: {} }), {
+				channel_id: OTHER,
+			});
 			if (elsewhere.ok)
 				problems.push('可以到别的频道（不是这里也不是她的小天地）问她');
 		} finally {
+			mock.restoreAll();
 			rmSync(base, { recursive: true, force: true });
 		}
 		return problems;
 	},
 );
 
-// ---- 第 8 条：群聊列频道 ----
+// ---- 第 8 条：群聊列频道（第 1 轮审查：用当次 REST 的权限，不用旧快取放行；分类自己验证） ----
 check(
-	'第 8 条：群聊里 discord_list_channels 只列这里的人看得到的频道',
+	'第 8 条：群聊里 discord_list_channels 只列这里的人看得到的频道（照当次 REST 的权限，不照旧快取）',
 	async () => {
 		const problems = [];
 		const { discordTools } = await load(social, 'discord-tools.mjs');
 		const base = mkdtempSync(path.join(tmpdir(), 'leftovers-list-'));
+		const deny = [{ id: GUILD, type: 0, allow: '0', deny: String(VIEW) }];
+		const open = [
+			{ id: GUILD, type: 0, allow: String(VIEW | HISTORY), deny: '0' },
+		];
 		try {
 			const rest = fakeRest();
-			rest.request = async (method, route) =>
-				route === `/guilds/${GUILD}/channels`
-					? [
-							{ id: '10', name: 'Text', type: 4, parent_id: null },
-							{ id: CHANNEL, name: 'here', type: 0, parent_id: '10' },
-							{ id: '12', name: 'general', type: 0, parent_id: '10' },
-							{
-								id: '13',
-								name: 'staff-only',
-								type: 0,
-								parent_id: '20',
-								topic: 'PRIVATE-topic',
-							},
-							{ id: '20', name: 'PRIVATE-category', type: 4, parent_id: null },
-						]
-					: [];
+			rest.request = async (_method, route) =>
+				route === `/guilds/${GUILD}`
+					? {
+							id: GUILD,
+							roles: [{ id: GUILD, permissions: String(VIEW | HISTORY) }],
+						}
+					: route === `/guilds/${GUILD}/channels`
+						? [
+								{
+									id: '10',
+									name: 'Text',
+									type: 4,
+									parent_id: null,
+									permission_overwrites: [],
+								},
+								{
+									id: CHANNEL,
+									name: 'here',
+									type: 0,
+									parent_id: '10',
+									permission_overwrites: deny,
+								},
+								{
+									id: '12',
+									name: 'general',
+									type: 0,
+									parent_id: '10',
+									permission_overwrites: [],
+								},
+								{
+									id: '13',
+									name: 'PRIVATE-just-hidden',
+									type: 0,
+									parent_id: '10',
+									topic: 'PRIVATE-new-topic',
+									permission_overwrites: deny,
+								},
+								{
+									id: '20',
+									name: 'PRIVATE-category',
+									type: 4,
+									parent_id: null,
+									permission_overwrites: deny,
+								},
+								{
+									id: '21',
+									name: 'open-child',
+									type: 0,
+									parent_id: '20',
+									permission_overwrites: open,
+								},
+							]
+						: [];
+			let invalidated = 0;
 			const { runtime, agent } = fakeRuntime({
 				root: path.join(base, 'home', 'social-runtime'),
 				groupRoot: path.join(base, 'srv', 'discord'),
 				discordRest: rest,
-				visibility: { warm: async () => {}, isPublic: (id) => id === '12' },
+				// 旧快取：13 刚改成不公开、闸道事件还没到，快取还说公开；分类 20 也说公开。
+				visibility: {
+					warm: async () => {},
+					isPublic: (id) => ['12', '13', '20', '21'].includes(id),
+					invalidate: () => invalidated++,
+				},
 			});
 			mkdirSync(runtime.root, { recursive: true });
 			const tool = discordTools(runtime, async (text) => text).find(
@@ -515,10 +729,18 @@ check(
 			const out = await tool.execute({}, { agent });
 			if (!out.ok) problems.push('（前提）列频道失败：' + out.message);
 			else {
-				if (/staff-only|PRIVATE/.test(out.message))
-					problems.push('群聊里列出了不公开频道的名字或主题');
-				if (!out.message.includes('general') || !out.message.includes('here'))
+				if (/PRIVATE/.test(out.message))
+					problems.push(
+						'群聊里列出了不公开频道（或分类）的名字或主题（照旧快取放行）',
+					);
+				if (
+					!['general', 'here', 'open-child'].every((name) =>
+						out.message.includes(name),
+					)
+				)
 					problems.push('（前提）公开的频道与这个频道要列出来');
+				if (!invalidated)
+					problems.push('当次 REST 跟快取对不上，没有作废那个服务器的快取');
 			}
 		} finally {
 			rmSync(base, { recursive: true, force: true });

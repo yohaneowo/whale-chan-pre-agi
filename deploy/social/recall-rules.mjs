@@ -505,7 +505,12 @@ export class ChannelVisibility {
 				channel = await this.fetch(`/channels/${id}`);
 			} catch (error) {
 				// Discord 说这个频道不存在（404 Unknown Channel）：记成删掉，之后不再问、不再算公开。
-				if (/\b404\b|10003/u.test(String(error?.message ?? error))) {
+				// 第 1 轮审查：这次查询已经过时（之后有变动、或同一个讨论串有更新的查询）就不用这个 404，
+				// 不然先发的旧 404 会把后发的查询问到的结果抹掉（而且记成删掉以后再也不会问）。
+				if (
+					!stale() &&
+					/\b404\b|10003/u.test(String(error?.message ?? error))
+				) {
 					this.channels.delete(id);
 					this.removed.add(id);
 				}

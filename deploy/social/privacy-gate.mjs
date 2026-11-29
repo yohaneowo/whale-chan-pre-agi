@@ -25,7 +25,7 @@
 //     正文里看起来像「(src:: …)」的字只是普通文字（第 3 轮审查）；item 要带那张卡（或 facts.md）的 meta。
 //   - 名字：记着在哪几则讯息看到的（name_sources），至少一则这里看得到才显示；没记出处的旧名字不显示。
 //   - 站长确认过的长期事实（facts.md 的「事實」）：主人亲手确认、说好每次聊天都带，算明确公开，放行。
-import { inWindow } from './recall-rules.mjs';
+import { ChannelVisibility, inWindow } from './recall-rules.mjs';
 
 export const GROUP_SCOPE = 'group';
 export const PRIVATE_NOTE = '（私下）';
@@ -388,22 +388,38 @@ export function recordSources(record) {
 }
 
 // discord_list_channels 的出口（#86 第 8 条）：以前在群聊也列出服务器所有频道的名字与主题（含不公开的）。
-// 群聊只列这里的人都看得到的：公开频道（isPublic，统一的可见性规则）与现在这个频道；分类只在底下有列出来的
-// 频道时才列（只装着不公开频道的分类，名字也不给）。full（主人私讯、本机私人会话）列全部。
+// 群聊只列这里的人都看得到的：公开频道与现在这个频道；full（主人私讯、本机私人会话）列全部。
+// 第 1 轮审查：
+//   - 公不公开照「当次 REST」拿到的服务器（guild：@everyone 的权限）与每个频道的权限覆写逐个算（统一的规则
+//     ChannelVisibility.everyone），不用可见性快取放行：频道刚改成不公开、同时改了主题，REST 回的已经是新主题，
+//     闸道事件还没到时快取还说公开。这次没问到服务器（或问到的不是这个服务器）：只列现在这个频道。
+//   - 分类自己验证：分类本身对大家公开才列名字；不公开的分类不会因为底下有公开的子频道就露出来。
 export function listableChannels(
 	rows,
-	{ isPublic = () => false, current, full = false } = {},
+	{ guild, guildId, current, full = false } = {},
 ) {
 	const list = Array.isArray(rows) ? rows : [];
 	if (full) return list;
-	const shown = list.filter(
-		(row) =>
-			row?.type !== 4 &&
-			(String(row?.id) === String(current ?? '') || isPublic(String(row?.id))),
-	);
-	const parents = new Set(shown.map((row) => String(row.parent_id ?? '')));
+	const fresh =
+		guild && (!guildId || String(guild.id) === String(guildId))
+			? guild
+			: undefined;
+	const here = String(current ?? '');
 	return list.filter(
 		(row) =>
-			shown.includes(row) || (row?.type === 4 && parents.has(String(row.id))),
+			(row?.type !== 4 && here !== '' && String(row?.id) === here) ||
+			(fresh !== undefined && ChannelVisibility.everyone(fresh, row)),
+	);
+}
+
+// 当次 REST 算出来的公开与否跟可见性快取对不上（权限刚改、闸道事件还没到）：回传 true，叫的人作废那个服务器的快取。
+export function staleVisibility(rows, { guild, isPublic = () => false } = {}) {
+	if (!guild || !Array.isArray(rows)) return false;
+	return rows.some(
+		(row) =>
+			row?.id !== undefined &&
+			row.type !== 4 &&
+			(isPublic(String(row.id)) === true) !==
+				ChannelVisibility.everyone(guild, row),
 	);
 }

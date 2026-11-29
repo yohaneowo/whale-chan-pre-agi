@@ -59,18 +59,35 @@ class PortLeftovers(unittest.TestCase):
         self.assertIn("progressPost(turn)", krita)
         self.assertIn("export function kritaLatest", krita)
         self.assertIn("budget()", krita)
+        # 第 1 轮审查：记下的版本带时间、贴过的标成贴过、之后又画过标成旧稿。
+        self.assertIn("at: Date.now()", krita)
+        self.assertIn("turn.latest.posted = true", krita)
+        self.assertIn("turn.latest.stale = true", krita)
         discord = (new / pl.SOCIAL / "discord-tools.mjs").read_text(encoding="utf-8")
         self.assertIn("export function ojousamaReplies", discord)
         self.assertIn("listableChannels(rows", discord)
-        self.assertIn("不用再另外回文字", discord)
+        self.assertIn("沒有新的話就不用再回文字", discord)
+        self.assertNotIn("再回的文字不會送出", discord)
+        # 第 1 轮审查：问大小姐的回答要绑这次发问（讨论串或挂回覆），核对来源；列频道用当次 REST 的权限。
+        self.assertIn("/channels/${channelId}/threads", discord)
+        self.assertIn("mode = 'bound'", discord)
+        self.assertNotIn("publicChannel", discord)
+        self.assertRegex(discord, r"return listableChannels\(rows, \{\s+guild,")
+        self.assertIn("staleVisibility(", discord)
         gateway = (new / pl.PLUGIN / "gateway-scopes.mjs").read_text(encoding="utf-8")
         self.assertIn("coalescedRequest(", gateway)
         self.assertNotIn("AbortSignal.timeout(3_000)", gateway)
         index = (new / pl.PLUGIN / "index.js").read_text(encoding="utf-8")
         self.assertIn("socialReadInside(path, roots", index)
-        self.assertIn("participation.answeredByTool?.(message.channel_id, message.id)", index)
+        self.assertNotIn("answeredByTool", index)
+        self.assertIn("participation.toolTexts?.(message.channel_id, message.id)", index)
+        self.assertIn("socialRepeatsToolText(prepared.text, ", index)
+        self.assertIn("participation.recordToolMessage(channelId, messageId, sentId, content)", index)
+        participation = (new / pl.PLUGIN / "natural-participation.mjs").read_text(encoding="utf-8")
+        self.assertIn("toolTexts(channelId, messageId)", participation)
         bridge = (new / pl.SOCIAL / "bridge.mjs").read_text(encoding="utf-8")
         self.assertIn("latest: (messageId) => kritaLatest(runtime, messageId)", bridge)
+        self.assertIn("repeatsToolText as socialRepeatsToolText", bridge)
         # 整个换掉的档就是仓库这一版。
         for name in pl.REPLACED:
             self.assertEqual((new / pl.SOCIAL / name).read_text(encoding="utf-8"),
@@ -80,7 +97,7 @@ class PortLeftovers(unittest.TestCase):
 
     def test_a_missing_joint_writes_nothing(self):
         index = self.old / pl.PLUGIN / "index.js"
-        write(index, index.read_text(encoding="utf-8").replace("participation.turnNotice", "x.turnNotice"))
+        write(index, index.read_text(encoding="utf-8").replace("const prepared = message.guild_id", "const prepped = message.guild_id"))
         with self.assertRaises(pl.Mismatch):
             pl.stage(self.old, self.tmp / "new", REPO)
         self.assertFalse((self.tmp / "new").exists())

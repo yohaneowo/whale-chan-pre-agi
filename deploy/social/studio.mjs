@@ -417,16 +417,19 @@ export class Studio {
 		let outcome;
 		let text;
 		let image;
+		let best;
 		if (job.cancelled) outcome = job.cancelled;
 		else if (delivered === 'final') outcome = 'delivered';
 		else if (result?.declined && !timedOut) {
 			// 画室判断不该画（例如真人恶搞）：照实说不画，不说「卡住了」。
 			outcome = 'declined';
 			text = STUDIO_TEXT.declined;
-		} else if (!result?.declined && (image = this.bestSoFar(job))) {
+		} else if (!result?.declined && (best = this.bestSoFar(job))) {
 			// 期限到（或没画完就停了），但已经画出一个版本：先把目前最好的版本交出去（#86 第 5 条）。
+			// 那一版中途已经贴过（进度）就不再贴同一张，只说一句（第 1 轮审查）。
 			outcome = timedOut ? 'timeout-partial' : 'partial';
 			text = STUDIO_TEXT.partial;
+			if (!best.posted) image = best;
 		} else if (delivered === 'preview') {
 			outcome = timedOut ? 'timeout-partial' : 'partial';
 			text = STUDIO_TEXT.partial;
@@ -482,10 +485,15 @@ export class Studio {
 	}
 
 	// 这则请求目前画到的版本（有 PNG 才算）；取不到就是 undefined。
+	// 第 1 轮审查：只交「现在的」版本——那一版之后又画过（stale）、或是这次开始画以前的（at 早于 startedAt、
+	// 或不知道是什么时候的），都是旧稿，不交。中途已经贴过的（posted）由 draw 决定不再贴。
 	bestSoFar(job) {
 		try {
 			const best = this.latest(job);
-			return best?.data?.length ? best : undefined;
+			if (!best?.data?.length || best.stale === true) return undefined;
+			if (!Number.isFinite(best.at) || best.at < job.startedAt)
+				return undefined;
+			return best;
 		} catch {
 			return undefined;
 		}
@@ -1157,7 +1165,7 @@ async function createStudioAgent(bridge, runtime, chatSessionId) {
 
 // 桥接登入后建画室：bridges.group／bridges.owner 是群聊与拥有者私讯的 SessionBridge，
 // rest 回覆原本那则请求，deliveries(messageId) 回传 Krita 实际回覆了几张（{ final, previews }），
-// latest(messageId) 回传 Krita 这则请求目前画到的版本（{ job, revision, data }，#86 第 5 条）。
+// latest(messageId) 回传 Krita 这则请求目前画到的版本（{ job, revision, data, at, posted, stale }，#86 第 5 条）。
 export function connectStudio({
 	runtime,
 	bridges,
