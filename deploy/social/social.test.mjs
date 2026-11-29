@@ -319,7 +319,11 @@ test('工具送讯来源：工具一开始执行时取宿主核对过的本轮�
 	});
 	const sent = [];
 	const rest = trackSocialSends(
-		{ request: async () => ({ id: '1' }) },
+		// 第 4 轮审查：关卡会先查频道（是不是跟大小姐的私讯），GET 回一个服务器里的文字频道。
+		{
+			request: async (method) =>
+				method === 'GET' ? { id: '1', type: 0, guild_id: '1' } : { id: '1' },
+		},
 		(channelId, messageId) => sent.push(messageId),
 	);
 	let go;
@@ -3439,7 +3443,8 @@ test('runSocialTurn：「正在输入」任何情况都熄灯，期限到了不�
 	// 工具送讯记到工具执行时记下的那则讯息名下；别的频道、typing、没有来源的（就算此刻有一轮在跑）都不记。
 	const sent = [];
 	const rest = trackSocialSends(
-		{ request: async (method, path) => ({ id: path.includes('typing') ? undefined : 's1' }) },
+		// 第 4 轮审查：关卡会先查频道（是不是跟大小姐的私讯），GET 回一个服务器里的文字频道。
+		{ request: async (method, path) => method === 'GET' ? { id: '1', type: 0, guild_id: '1' } : ({ id: path.includes('typing') ? undefined : 's1' }) },
 		(channelId, messageId, id) => sent.push([channelId, messageId, id]),
 	);
 	const origin = { sessionId: 'chat', channelId: '42', messageId: 'm4' };

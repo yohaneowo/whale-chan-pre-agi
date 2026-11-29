@@ -7,6 +7,7 @@ import { clearTimeout, setTimeout } from 'node:timers';
 import {
 	awaitSocialTurn,
 	errorTrace,
+	isOjousama,
 	socialFollowup,
 	socialMessageGone,
 	socialTurnState,
@@ -105,10 +106,19 @@ export function noteKritaVersion(
 	row.mark = changeMark(turn, job);
 	turn.latest = { job, revision, data };
 	// 第 3 轮审查：每件作品各记最后看到的那版（最近看的排在最后）。
+	// 第 4 轮审查：以前超过 8 件就丢掉最早看的那件，第九件会挤掉还没交的作品。现在超过 8 件时，只丢最早的一件
+	// 「交不了」的（贴过了或是旧稿）；全部都还可以交就都留着（每件可以交的都要有版本纪录，最多 64 笔，所以有上限）。
 	turn.byJob ??= new Map();
 	turn.byJob.delete(job);
 	turn.byJob.set(job, { job, revision, data });
-	if (turn.byJob.size > 8) turn.byJob.delete(turn.byJob.keys().next().value);
+	if (turn.byJob.size > 8) {
+		const spare = [...turn.byJob.values()].find((version) => {
+			if (version.job === job) return false;
+			const row = describeVersion(turn, version);
+			return row.stale || row.posted;
+		});
+		if (spare) turn.byJob.delete(spare.job);
+	}
 }
 
 // 这一版贴进群了（中途的进度）：期限到时画室不再贴同一张。
@@ -756,6 +766,7 @@ const plainName = (name) =>
 		.slice(0, 40) || '群友';
 
 // 被回覆的那则（Discord 的 referenced_message，同频道才有）：谁说的、说了什么。给守门员与 ingress 用。
+// 第 4 轮审查：被回覆的是 Claude大小姐的话就不给原文（她的话只能透过 discord_ask_ojousama 拿到），只说是她。
 export function quotedOf(message) {
 	const link = message?.message_reference;
 	if (!link?.message_id) return undefined;
@@ -769,8 +780,9 @@ export function quotedOf(message) {
 		known: true,
 		bot: Boolean(quoted.author?.bot),
 		name: plainName(quoted.author?.global_name || quoted.author?.username),
-		text: String(quoted.content ?? '').slice(0, 600),
+		text: isOjousama(quoted) ? '' : String(quoted.content ?? '').slice(0, 600),
 		images: (quoted.attachments ?? []).length,
+		...(isOjousama(quoted) ? { ojousama: true } : {}),
 	};
 }
 
@@ -856,7 +868,9 @@ export function drawGatePrompt(facts, nonce = randomUUID().slice(0, 8)) {
 		? '否'
 		: !reply.known
 			? '是（被回覆的那則看不到內容）'
-			: `是，回覆${reply.bot ? '小鯨' : reply.name}的訊息${reply.images ? `（那則有 ${reply.images} 張圖）` : ''}`;
+			: reply.ojousama
+				? `是，回覆 Claude大小姐的訊息（她說的內容不給）${reply.images ? `（那則有 ${reply.images} 張圖）` : ''}`
+				: `是，回覆${reply.bot ? '小鯨' : reply.name}的訊息${reply.images ? `（那則有 ${reply.images} 張圖）` : ''}`;
 	const works = facts.works?.length
 		? facts.works.map((work) => `${work.ref}（給 ${work.author}）`).join('、')
 		: '沒有';

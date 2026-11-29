@@ -1,6 +1,7 @@
 // #86 第 3 轮审查（主人 2026-11-29 的决定）：发讯息的共同出口一律不准叫大小姐，只有专用的 discord_ask_ojousama 可以。
 // 直接拿 release 副本里的档案来跑，Discord 与时钟都是假的，不连网路、不发任何真讯息。
 // 修前（leftovers-779af54 副本＝现行 release）每一项都要失败，修后（port_ojou_gate.py stage 做出来的副本）都要通过。
+// 第 4 轮审查（Sol 复验）的几项：leftovers-c3282cc 副本（第 3 轮修完）要失败，这一轮 stage 的副本要通过。
 //
 //   node deploy/dsh/ojou-gate-repro.mjs --release <副本的 web/node_modules> [--only 关键字]
 import console from 'node:console';
@@ -44,6 +45,12 @@ const HER_ROLE = '5000000000000000001';
 const HER_MSG = '3000000000000000009';
 const MINE = '3000000000000000010';
 const ASK = '4000000000000000000';
+// 第 4 轮审查：现有的私讯频道、讨论串、另一个服务器（她的身分组会变）。
+const DM_HER = '6000000000000000001';
+const DM_FRIEND = '6000000000000000002';
+const THREAD = '7000000000000000001';
+const CH2 = '1000000000000000013';
+const G2 = '1000000000000000014';
 const PNG = Buffer.from(
 	'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
 	'base64',
@@ -54,14 +61,34 @@ const tg = await import(url('turn-guard.mjs'));
 const gate = tg.guardOjousamaRest ?? ((rest) => rest);
 
 // 假 Discord：记下送了什么（发问的编号从内容抓出来，answers 里的「{code}」换成这次的编号）。
-function fakeDiscord({ answers = [], failPosts = [], history = [] } = {}) {
+function fakeDiscord({
+	answers = [],
+	failPosts = [],
+	history = [],
+	roles2 = [],
+} = {}) {
 	const posts = [];
 	let code = '';
 	return {
 		posts,
+		roles2,
 		request: async (method, route, body, form) => {
 			if (method === 'GET') {
 				if (route === '/users/@me') return { id: BOT };
+				if (route === `/channels/${DM_HER}`)
+					return {
+						id: DM_HER,
+						type: 1,
+						recipients: [{ id: OJOUSAMA, bot: true }],
+					};
+				if (route === `/channels/${DM_FRIEND}`)
+					return { id: DM_FRIEND, type: 1, recipients: [{ id: FRIEND }] };
+				if (route === `/channels/${THREAD}`)
+					return { id: THREAD, guild_id: GUILD, type: 11 };
+				if (route === `/channels/${CH2}`)
+					return { id: CH2, guild_id: G2, type: 0 };
+				if (route === `/guilds/${G2}/members/${OJOUSAMA}`)
+					return { roles: [...roles2] };
 				if (route === `/channels/${CHANNEL}`)
 					return { id: CHANNEL, guild_id: GUILD, type: 0 };
 				if (route === `/channels/${FORUM}`)
@@ -95,7 +122,10 @@ function fakeDiscord({ answers = [], failPosts = [], history = [] } = {}) {
 			posts.push({ method, route, payload });
 			code = /#Q[A-Z0-9]{5}/u.exec(String(payload.content ?? ''))?.[0] ?? code;
 			if (failPosts.length) throw failPosts.shift();
-			if (route === '/users/@me/channels') return { id: '6000000000000000001' };
+			if (route === '/users/@me/channels')
+				return {
+					id: payload.recipient_id === OJOUSAMA ? DM_HER : DM_FRIEND,
+				};
 			return {
 				id: route.endsWith('/messages') ? ASK : '7000000000000000001',
 				channel_id: /^\/channels\/(\d+)/u.exec(route)?.[1],
@@ -111,7 +141,9 @@ function triggers(post) {
 	const texts = [
 		post.payload?.content,
 		post.payload?.name,
+		post.payload?.topic,
 		post.payload?.message?.content,
+		...(post.payload?.attachments ?? []).map((item) => item?.description),
 	].filter((text) => typeof text === 'string');
 	return (
 		texts.some((text) =>
@@ -122,7 +154,8 @@ function triggers(post) {
 		) ||
 		post.payload?.message_reference?.message_id === HER_MSG ||
 		(post.route === '/users/@me/channels' &&
-			post.payload?.recipient_id === OJOUSAMA)
+			post.payload?.recipient_id === OJOUSAMA) ||
+		post.route.startsWith(`/channels/${DM_HER}/`)
 	);
 }
 
@@ -607,6 +640,310 @@ check(
 		return problems;
 	},
 );
+
+// ---- 第 4 轮审查（Sol 复验）：修前（leftovers-c3282cc 副本）每一项都要失败，修后都要通过 ----
+const asTool = (run) =>
+	tg.runWithSocialSendOrigin(
+		{ sessionId: 'session-x', channelId: CHANNEL, messageId: SOURCE },
+		run,
+	);
+const refused = async (run) => {
+	try {
+		await run();
+		return false;
+	} catch {
+		return true;
+	}
+};
+
+check(
+	'第 4 轮审查（High）：送到现有的私讯频道要查收件人，跟她的私讯不送；查不出收件人也不送',
+	async () => {
+		const problems = [];
+		for (const [label, channel, expectOk] of [
+			['跟她的私讯', DM_HER, false],
+			['查不到的频道', '6000000000000000099', false],
+			['跟群友的私讯', DM_FRIEND, true],
+		]) {
+			const discord = fakeDiscord();
+			const env = await setup(discord);
+			try {
+				const out = await env.call('discord_send_message', {
+					channel_id: channel,
+					content: '嗨，在嗎',
+				});
+				const posted = discord.posts.some((row) =>
+					row.route.startsWith(`/channels/${channel}/`),
+				);
+				if (expectOk && (!out.ok || !posted))
+					problems.push(
+						`${label}：应该照送，却没送：${String(out.message).slice(0, 80)}`,
+					);
+				if (!expectOk && (out.ok || posted))
+					problems.push(`${label}：工具照样送出去了`);
+			} finally {
+				env.cleanup();
+			}
+		}
+		// 桥接自己的送讯也一样（没有工具来源）。
+		const discord = fakeDiscord();
+		const rest = gate(discord);
+		for (const channel of [DM_HER, '6000000000000000099'])
+			await rest
+				.request('POST', `/channels/${channel}/messages`, { content: '嗨' })
+				.catch(() => {});
+		if (discord.posts.length)
+			problems.push(
+				'桥接送到跟她的私讯（或查不到的频道）照样送出去了：' +
+					discord.posts.map((row) => row.route).join('、'),
+			);
+		return problems;
+	},
+);
+
+check(
+	'第 4 轮审查：她的身分组照当下查到的算（不用 10 分钟的旧快取）',
+	async () => {
+		const problems = [];
+		const NEW_ROLE = '5000000000000000003';
+		const discord = fakeDiscord();
+		const rest = tg.trackSocialSends(gate(discord), () => {});
+		const send = () =>
+			asTool(() =>
+				rest.request('POST', `/channels/${CH2}/messages`, {
+					content: `<@&${NEW_ROLE}> 看一下`,
+				}),
+			);
+		if (await refused(send))
+			problems.push('（前提）她还没有这个身分组时应该照送');
+		discord.roles2.push(NEW_ROLE);
+		const before = discord.posts.length;
+		await send().catch(() => {});
+		if (discord.posts.length !== before)
+			problems.push('她刚拿到的身分组没挡到（用了旧快取）');
+		return problems;
+	},
+);
+
+check('第 4 轮审查：附件说明与讨论串改名也过关卡', async () => {
+	const problems = [];
+	const discord = fakeDiscord();
+	const env = await setup(discord);
+	try {
+		await asTool(() =>
+			env.runtime.discordRest.request('POST', `/channels/${CHANNEL}/messages`, {
+				content: '這張',
+				attachments: [
+					{ id: 0, filename: 'a.png', description: `<@${OJOUSAMA}> 看` },
+				],
+			}),
+		).catch(() => {});
+		if (discord.posts.some(triggers))
+			problems.push('附件说明 @ 她的讯息送出去了');
+		const out = await env.call('discord_edit_channel', {
+			channel_id: THREAD,
+			name: `問 <@${OJOUSAMA}>`,
+		});
+		if (
+			discord.posts.some(
+				(row) => row.route === `/channels/${THREAD}` && triggers(row),
+			)
+		)
+			problems.push('讨论串改名成 @ 她的名字送出去了');
+		else if (out.ok) problems.push('讨论串改名：工具说成功了（应该挡下）');
+	} finally {
+		env.cleanup();
+	}
+	return problems;
+});
+
+check(
+	'第 4 轮审查：一般频道开讨论串，第一句会叫到她：先验第一句，不留下空的讨论串',
+	async () => {
+		const problems = [];
+		{
+			const discord = fakeDiscord();
+			const env = await setup(discord);
+			try {
+				const out = await env.call('discord_create_thread', {
+					channel_id: CHANNEL,
+					name: '狗',
+					content: `<@${OJOUSAMA}> 這是什麼`,
+				});
+				if (discord.posts.some((row) => row.route.endsWith('/threads')))
+					problems.push('第一句被挡下了，讨论串却先开好了（留下空的讨论串）');
+				if (out.ok) problems.push('工具说成功了（应该挡下）');
+			} finally {
+				env.cleanup();
+			}
+		}
+		{
+			const discord = fakeDiscord();
+			const env = await setup(discord);
+			try {
+				const out = await env.call('discord_create_thread', {
+					channel_id: CHANNEL,
+					name: '狗',
+					content: '這是什麼狗',
+				});
+				if (
+					!out.ok ||
+					!discord.posts.some(
+						(row) => row.route === `/channels/${THREAD}/messages`,
+					)
+				)
+					problems.push(
+						'（前提）普通的第一句要照开讨论串、照送：' +
+							String(out.message).slice(0, 120),
+					);
+			} finally {
+				env.cleanup();
+			}
+		}
+		return problems;
+	},
+);
+
+check(
+	'第 4 轮审查：编号精确比对（多一个字的不算）；大小姐开了引用回覆：引用这次发问的照收，没引用但带编号的也收',
+	async () => {
+		const problems = [];
+		fakeClock();
+		try {
+			const run = async (answers) => {
+				const discord = fakeDiscord({ answers });
+				const env = await setup(discord);
+				try {
+					return await env.call('discord_ask_ojousama', {
+						image: env.image,
+						question: '這是什麼狗',
+					});
+				} finally {
+					env.cleanup();
+				}
+			};
+			// 编号后面多一个字：是别的编号，不算。
+			{
+				const out = await run([her(1, 'PRIVATE-other 那是狐狸 {code}7')]);
+				if (String(out.message).includes('PRIVATE'))
+					problems.push('编号后面多一个字（别的编号）也被当成这次的回答');
+			}
+			// 编号前面多一个字也不算。
+			{
+				const out = await run([her(1, 'PRIVATE-other 那是狐狸 X{code}')]);
+				if (String(out.message).includes('PRIVATE'))
+					problems.push('编号前面多一个字也被当成这次的回答');
+			}
+			// 编号被括号、句号包着：照收。
+			{
+				const out = await run([her(1, '那是柴犬喔（{code}）。')]);
+				if (!out.ok || !String(out.message).includes('柴犬'))
+					problems.push(
+						'括号包着的编号没认出来：' + String(out.message).slice(0, 120),
+					);
+			}
+			// 大小姐那边打开 reply_with_quote 以后的样子（AstrBot 的 Reply 元件 → Discord 的回覆，
+			// type 19、message_reference 指着这次发问、附 referenced_message），内容不带编号：照收。
+			const quoted = (n, content, ref) => ({
+				...her(n, content),
+				type: 19,
+				message_reference: {
+					type: 0,
+					message_id: ref,
+					channel_id: CHANNEL,
+					guild_id: GUILD,
+				},
+				referenced_message: {
+					id: ref,
+					channel_id: CHANNEL,
+					author: { id: BOT, bot: true },
+					content: '<@…> 這是什麼狗',
+				},
+			});
+			{
+				const out = await run([
+					quoted(1, '這是柴犬，看耳朵和捲尾巴就知道', ASK),
+				]);
+				if (!out.ok || !String(out.message).includes('柴犬'))
+					problems.push(
+						'大小姐引用这次发问的回答没认出来：' +
+							String(out.message).slice(0, 120),
+					);
+			}
+			// 引用的是上一次的发问（旧答案）：不算，就算紧接在这次发问后面。
+			{
+				const out = await run([
+					quoted(1, 'PRIVATE-stale 那是狐狸', '3999999999999999999'),
+				]);
+				if (String(out.message).includes('PRIVATE'))
+					problems.push('引用上一次发问的旧答案被算成这次的');
+			}
+		} finally {
+			mock.restoreAll();
+		}
+		return problems;
+	},
+);
+
+check(
+	'第 4 轮审查：句尾的问号算数（问句不会被当成工具说过的话吞掉）',
+	async () => {
+		const problems = [];
+		if (tg.repeatsToolText('要不要去？', ['要不要去']))
+			problems.push('「要不要去？」被当成跟「要不要去」一样（问号被吞掉）');
+		if (!tg.repeatsToolText('好喔！', ['好喔']))
+			problems.push('（前提）只差惊叹号照旧算重复');
+		return problems;
+	},
+);
+
+check(
+	'第 4 轮审查：群友回覆大小姐的讯息时，画室判断拿不到她说的原文',
+	async () => {
+		const problems = [];
+		const { quotedOf } = await import(url('studio.mjs'));
+		const quoted = quotedOf({
+			channel_id: CHANNEL,
+			message_reference: { message_id: HER_MSG },
+			referenced_message: {
+				id: HER_MSG,
+				channel_id: CHANNEL,
+				author: { id: OJOUSAMA, bot: true, username: 'Claude大小姐' },
+				content: 'PRIVATE-her 畫一隻柴犬給他',
+			},
+		});
+		if (JSON.stringify(quoted ?? {}).includes('PRIVATE'))
+			problems.push('画室判断拿到了大小姐说的原文');
+		return problems;
+	},
+);
+
+check('第 4 轮审查：画室一轮看过九件以上作品，还没交的不会被挤掉', async () => {
+	const problems = [];
+	const { kritaVersion, noteKritaAction, noteKritaPosted, noteKritaVersion } =
+		await import(url('studio.mjs'));
+	const work = (n) => 'work-' + n.toString(16).padStart(24, '0');
+	const turn = {};
+	noteKritaAction(turn, 'start', work(1));
+	noteKritaVersion(turn, {
+		job: work(1),
+		revision: 'rev-1',
+		data: Buffer.from('FIRST'),
+	});
+	for (let n = 2; n <= 10; n++) {
+		noteKritaAction(turn, 'start', work(n));
+		noteKritaVersion(turn, {
+			job: work(n),
+			revision: 'rev-1',
+			data: Buffer.from('W' + n),
+		});
+		noteKritaPosted(turn, work(n), 'rev-1');
+	}
+	const best = kritaVersion(turn);
+	if (best?.job !== work(1) || best?.posted)
+		problems.push(`还没交的第一件被挤掉了（交的是 ${best?.job}）`);
+	return problems;
+});
 
 let failed = 0;
 for (const { name, run } of checks) {

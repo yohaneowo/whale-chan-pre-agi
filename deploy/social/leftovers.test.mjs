@@ -218,10 +218,11 @@ test('#86 第 4 条：工具送到频道的讯息，把 Discord 回的内容交�
 	const seen = [];
 	const rest = trackSocialSends(
 		{
-			request: async (_method, _path, body) => ({
-				id: '555',
-				content: body?.content ?? '',
-			}),
+			// 第 4 轮审查：关卡会先查频道（是不是跟大小姐的私讯），假 Discord 回一个服务器里的文字频道。
+			request: async (method, _path, body) =>
+				method === 'GET'
+					? { id: '77', type: 0, guild_id: '1' }
+					: { id: '555', content: body?.content ?? '' },
 		},
 		(...args) => seen.push(args),
 	);
@@ -390,4 +391,17 @@ test('#86 第 4 条（第 3 轮审查）：句子中间的标点、提及、英�
 		]),
 		true,
 	);
+});
+
+// ---- 第 4 轮审查 ----
+test('#86 第 4 条（第 4 轮审查）：句尾的问号算数（问句跟直述句不一样）', async () => {
+	const { repeatsToolText } = await import('./turn-guard.mjs');
+	assert.equal(repeatsToolText('要不要去？', ['要不要去']), false);
+	assert.equal(repeatsToolText('明天下雨?', ['明天下雨。']), false);
+	assert.equal(
+		repeatsToolText('真的嗎？', ['真的嗎?']),
+		true,
+		'全形半形的问号一样',
+	);
+	assert.equal(repeatsToolText('好喔！', ['好喔']), true, '惊叹号照旧不算');
 });

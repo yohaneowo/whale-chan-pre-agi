@@ -746,6 +746,7 @@ export function foldSocialReply(events, promptSeq) {
 // 现在只忽略不改意思的差别：全形半形与大小写（NFKC）、表情符号与自订表情、千分位的逗号、句尾的句号惊叹号
 // 之类、中文或标点旁边的空白；句子中间的标点（顿号、逗号、冒号……）、提及（<@…>）、两个英文字或数字之间的
 // 空白都照留。剩下的要跟工具送过的某一则一模一样才算重复。没有字（只剩标点表情）也算重复。工具没送过字：不算重复。
+// 第 4 轮审查：句尾的问号也算数（「要不要去？」是问句，跟「要不要去」不一样）；全形半形的问号一样（NFKC）。
 const SPACED = /[\p{L}\p{N}]/u;
 const UNSPACED =
 	/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -771,7 +772,7 @@ const plainText = (text) => {
 				char !== ' ' || keepsSpace(chars[index - 1], chars[index + 1]),
 		)
 		.join('')
-		.replace(/[\s.!?~…、,;:。．｡､]+$/u, '');
+		.replace(/[\s.!~…、,;:。．｡､]+$/u, '');
 };
 export function repeatsToolText(text, sent) {
 	const earlier = (Array.isArray(sent) ? sent : []).map(plainText);
@@ -841,9 +842,17 @@ export function coalescedRequest(
 // 桥接自己送的（她这一轮最后的回话、分段、斜线指令的回覆）：没办法退回给她，改写成叫不到她的样子再送
 // （@她换成「大小姐」，她的身分组换成「（身分組）」，开头的「/」前面加一个零宽空白）；开私讯给她一律不做。
 // 桥接只回群友的讯息（bot 的讯息不进来），回覆的对象不会是她，所以桥接自己的回覆不另外查被回覆的是谁。
+// 第 4 轮审查（Sol 复验）：
+//   - 以前只挡「新开跟她的私讯」；拿到一个现有的私讯频道 ID 就直接送。现在送到任何频道（讯息、改讯息、讨论串）
+//     都先查这个频道：是私讯就看收件人，有她就不送（工具和桥接都是）；查不出来（查询失败、私讯却没有收件人）就不送。
+//   - 她的身分组不再快取 10 分钟：每次照当下查到的算。（频道是哪个服务器、私讯的收件人不会变，查到的会记着。）
+//   - 附件说明（attachments[].description）、讨论串或频道改名（PATCH /channels/… 的 name、topic）也要检查。
+//   - ojousamaPreflight：只检查、不送（开讨论串前先验第一句，免得第一句被挡时留下一个空的讨论串）。
 export const OJOUSAMA_ID = '1565256739425751070';
 export const OJOUSAMA_REFUSAL =
 	'這則沒有發出去：它會叫到 Claude大小姐（@ 她或她的身分組、回覆她的訊息、用「/」開頭、私訊她都會）。要問大小姐請用專用工具 discord_ask_ojousama（只能在現在這個頻道問）。';
+export const OJOUSAMA_UNKNOWN =
+	'這則沒有發出去：查不到這個頻道是什麼（是不是跟 Claude大小姐的私訊），查不出來就不送。要問大小姐請用專用工具 discord_ask_ojousama（只能在現在這個頻道問）。';
 const OJOUSAMA_GATED = Symbol.for('whale.ojousama-gate');
 const ojousamaPermit = new AsyncLocalStorage();
 
@@ -915,6 +924,9 @@ function outgoingOf(method, path, body, form) {
 	if (verb === 'POST' && /^\/interactions\/\d+\/[^/]+\/callback$/u.test(route))
 		return of('interaction', undefined);
 	if (verb === 'POST' && route === '/users/@me/channels') return of('dm');
+	// 第 4 轮审查：讨论串或频道改名、改主题。
+	if (verb === 'PATCH' && (match = /^\/channels\/(\d+)$/u.exec(route)))
+		return of('channel', match[1]);
 	return undefined;
 }
 
@@ -925,38 +937,87 @@ function fieldsOf(req, payload = req.payload) {
 		if (holder && typeof holder[key] === 'string' && holder[key])
 			out.push([holder, key, message]);
 	};
-	if (req.kind === 'message') add(payload, 'content', true);
-	if (req.kind === 'edit') add(payload, 'content', false);
+	// 第 4 轮审查：附件说明也算。
+	const attachments = (holder) => {
+		for (const item of Array.isArray(holder?.attachments)
+			? holder.attachments
+			: [])
+			add(item, 'description', false);
+	};
+	if (req.kind === 'message') {
+		add(payload, 'content', true);
+		attachments(payload);
+	}
+	if (req.kind === 'edit') {
+		add(payload, 'content', false);
+		attachments(payload);
+	}
 	if (req.kind === 'thread') {
 		add(payload, 'name', false);
 		add(payload.message, 'content', true);
+		attachments(payload.message);
 	}
-	if (req.kind === 'interaction') add(payload.data, 'content', true);
+	if (req.kind === 'interaction') {
+		add(payload.data, 'content', true);
+		attachments(payload.data);
+	}
+	if (req.kind === 'channel') {
+		add(payload, 'name', false);
+		add(payload, 'topic', false);
+	}
 	return out;
 }
 
+// 这个频道是什么：{ guildId }（服务器里的频道、讨论串）或 { dm: true, recipients }（私讯）。查不出来就丢错。
+// 第 4 轮审查：频道属于哪个服务器、一对一私讯的收件人都不会变，查到就记着（最多 1000 个）；群组私讯（type 3）
+// 的成员会变，每次重查。频道没给 type、私讯没给收件人，都当成查不出来。
+const channelCache = new Map();
+async function channelInfo(channelId, lookup) {
+	const key = String(channelId);
+	const hit = channelCache.get(key);
+	if (hit) return hit;
+	const channel = await lookup(`/channels/${key}`);
+	const type = channel?.type;
+	if (!Number.isInteger(type)) throw new Error('unknown channel type');
+	let info;
+	if (type === 1 || type === 3) {
+		if (!Array.isArray(channel.recipients) || !channel.recipients.length)
+			throw new Error('dm without recipients');
+		info = {
+			dm: true,
+			recipients: new Set(
+				channel.recipients.map((row) => String(row?.id ?? row ?? '')),
+			),
+		};
+	} else
+		info = {
+			dm: false,
+			guildId: channel.guild_id ? String(channel.guild_id) : undefined,
+		};
+	if (type !== 3) {
+		channelCache.set(key, info);
+		if (channelCache.size > 1000)
+			channelCache.delete(channelCache.keys().next().value);
+	}
+	return info;
+}
+
 // 她在这个频道所在的服务器拥有的身分组（查不到就是 undefined：当成提到的身分组都是她的）。
-const ojousamaRoleCache = new Map();
-async function ojousamaRoles(channelId, lookup, now = Date.now()) {
+// 第 4 轮审查：不快取，每次照当下查到的算（她刚拿到的身分组也挡得到）。
+async function ojousamaRoles(channelId, lookup) {
 	if (!channelId || typeof lookup !== 'function') return undefined;
 	try {
-		const channel = await lookup(`/channels/${channelId}`);
-		const guildId = channel?.guild_id;
+		const { guildId } = await channelInfo(channelId, lookup);
 		if (!guildId) return new Set();
-		const hit = ojousamaRoleCache.get(String(guildId));
-		if (hit && now - hit.at < 10 * 60_000) return hit.roles;
-		let roles;
 		try {
 			const member = await lookup(`/guilds/${guildId}/members/${OJOUSAMA_ID}`);
-			roles = new Set((member?.roles ?? []).map(String));
+			return new Set((member?.roles ?? []).map(String));
 		} catch (error) {
 			// 她不在这个服务器（Unknown Member）：没有她的身分组。
 			if (!/\b10007\b|Unknown Member/u.test(String(error?.message ?? '')))
 				throw error;
-			roles = new Set();
+			return new Set();
 		}
-		ojousamaRoleCache.set(String(guildId), { roles, at: now });
-		return roles;
 	} catch {
 		return undefined;
 	}
@@ -970,6 +1031,15 @@ export async function ojousamaTriggers(req, { lookup, origin } = {}) {
 			? ['dm']
 			: [];
 	const reasons = new Set();
+	// 第 4 轮审查：送到现有频道的讯息（含改讯息、讨论串）先查频道：跟她的私讯不送，查不出来也不送。
+	if (['message', 'edit', 'thread'].includes(req.kind) && req.channelId) {
+		try {
+			const info = await channelInfo(req.channelId, lookup);
+			if (info.dm && info.recipients.has(OJOUSAMA_ID)) reasons.add('dm');
+		} catch {
+			reasons.add('unknown');
+		}
+	}
 	const roleIds = new Set();
 	for (const [holder, key, message] of fieldsOf(req)) {
 		const text = holder[key];
@@ -1039,31 +1109,43 @@ async function defuse(req, body, form, lookup) {
 }
 
 // 包住 Discord REST（桥接建好 DiscordRest 以后马上包；trackSocialSends 也会包，已经包过的不再包）。
+// 第 4 轮审查：多一个 ojousamaPreflight(method, path, body, form)：照同样的规矩检查、不送，会被挡就丢同样的错。
+// 桥接自己的送讯（没有工具来源）可以改写的就改写；改写不了的（私讯她、查不到频道）也丢错。
 export function guardOjousamaRest(rest) {
 	if (!rest || rest[OJOUSAMA_GATED]) return rest;
+	const judge = async (target, method, path, body, form) => {
+		const req = outgoingOf(method, path, body, form);
+		if (!req || permitted(req, ojousamaPermit.getStore())) return { ok: true };
+		const lookup = (route) =>
+			target.request(
+				'GET',
+				route,
+				undefined,
+				undefined,
+				globalThis.AbortSignal.timeout(4_000),
+			);
+		const origin = sendOrigin.getStore();
+		const reasons = await ojousamaTriggers(req, { lookup, origin });
+		if (!reasons.length) return { ok: true };
+		if (reasons.includes('unknown')) throw new Error(OJOUSAMA_UNKNOWN);
+		if (origin || req.kind === 'dm' || reasons.includes('dm'))
+			throw new Error(OJOUSAMA_REFUSAL);
+		return { ok: false, req, lookup };
+	};
 	return new Proxy(rest, {
 		get(target, key, receiver) {
 			if (key === OJOUSAMA_GATED) return true;
+			if (key === 'ojousamaPreflight')
+				return async (method, path, body, form) => {
+					await judge(target, method, path, body, form);
+				};
 			if (key !== 'request') return Reflect.get(target, key, receiver);
 			return async (method, path, body, form, ...more) => {
 				const send = (b = body, f = form) =>
 					target.request(method, path, b, f, ...more);
-				const req = outgoingOf(method, path, body, form);
-				if (!req || permitted(req, ojousamaPermit.getStore()))
-					return await send();
-				const lookup = (route) =>
-					target.request(
-						'GET',
-						route,
-						undefined,
-						undefined,
-						globalThis.AbortSignal.timeout(4_000),
-					);
-				const origin = sendOrigin.getStore();
-				const reasons = await ojousamaTriggers(req, { lookup, origin });
-				if (!reasons.length) return await send();
-				if (origin || req.kind === 'dm') throw new Error(OJOUSAMA_REFUSAL);
-				const fixed = await defuse(req, body, form, lookup);
+				const verdict = await judge(target, method, path, body, form);
+				if (verdict.ok) return await send();
+				const fixed = await defuse(verdict.req, body, form, verdict.lookup);
 				return await send(fixed.body, fixed.form);
 			};
 		},

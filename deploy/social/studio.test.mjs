@@ -537,6 +537,8 @@ test('工具送讯照「是哪则讯息送出的」记帐：挂回复算被回�
 	const rest = trackSocialSends(
 		{
 			request: async (method, path, body) => {
+				// 第 4 轮审查：关卡会先查频道（是不是跟大小姐的私讯），GET 回一个服务器里的文字频道。
+				if (method === 'GET') return { id: '1', type: 0, guild_id: '1' };
 				if (body?.content === 'slow') await slow;
 				return { id: 's-' + sent.length + '-' + (body?.content ?? 'form') };
 			},
@@ -600,7 +602,13 @@ test('A 的工具跨轮才发出、没挂回复：照发送来源算给 A，不�
 	const timers = manualTimers();
 	const sent = [];
 	const rest = trackSocialSends(
-		{ request: async () => ({ id: 'sent-1' }) },
+		// 第 4 轮审查：关卡会先查频道（是不是跟大小姐的私讯），GET 回一个服务器里的文字频道。
+		{
+			request: async (method) =>
+				method === 'GET'
+					? { id: '1', type: 0, guild_id: '1' }
+					: { id: 'sent-1' },
+		},
 		(channelId, messageId) => sent.push(messageId),
 	);
 	// runtime 注册工具时包的那一层：执行一开始问宿主「现在在跑哪则」。
@@ -2230,4 +2238,33 @@ test('#86 第 5 条（第 3 轮审查）：画了新稿以后回头看一眼旧�
 	await flush(30);
 	await studio.idle;
 	assert.deepEqual(notes.at(-1), [ids(203), STUDIO_TEXT.partial, 'NEW1']);
+});
+
+// ---- 第 4 轮审查：画室第九件作品不能挤掉还没交的作品 ----
+test('第 4 轮审查：一轮看过九件以上作品，最早那件还没交也不会被挤掉', async () => {
+	const { kritaVersion, noteKritaAction, noteKritaPosted, noteKritaVersion } =
+		await import('./studio.mjs');
+	const work = (n) => 'work-' + n.toString(16).padStart(24, '0');
+	const turn = {};
+	// 第一件：这一轮画的、还没贴过（可以交）。
+	noteKritaAction(turn, 'start', work(1));
+	noteKritaVersion(turn, {
+		job: work(1),
+		revision: 'rev-1',
+		data: Buffer.from('FIRST'),
+	});
+	// 接着看了九件、每件都贴过了。
+	for (let n = 2; n <= 10; n++) {
+		noteKritaAction(turn, 'start', work(n));
+		noteKritaVersion(turn, {
+			job: work(n),
+			revision: 'rev-1',
+			data: Buffer.from('W' + n),
+		});
+		noteKritaPosted(turn, work(n), 'rev-1');
+	}
+	const best = kritaVersion(turn);
+	assert.equal(best.job, work(1), '还没交的第一件不能被挤掉');
+	assert.equal(best.posted, false);
+	assert.equal(best.data.toString(), 'FIRST');
 });

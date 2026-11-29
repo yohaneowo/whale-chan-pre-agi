@@ -12,6 +12,9 @@
    - dsh-social-runtime/discord-tools.mjs：问大小姐只收精确回覆或带着这次编号的回答；发问带 nonce，
      没确认时同一个 nonce 再送一次、还是没确认就保留额度；发问只在关卡许可里送；读讯息不收她的话；
      发讯息的说明写明不能用来叫她。
+     第 4 轮审查（Sol 复验）：编号精确比对（前后再接英文字母或数字的是别的编号）；一般频道开讨论串先验第一句
+     （关卡的 ojousamaPreflight），过了才开，不留下空的讨论串。大小姐那边打开引用回覆（reply_with_quote）以后，
+     她的回答会挂回覆指着这次发问（精确回覆），编号是备援。
    - dsh-social-runtime/chat-tools.mjs：翻聊天纪录不收她的话。
 任何一个接点对不上就整个停下，一个档都不写。
 
@@ -61,13 +64,20 @@ export function ojousamaCode(pick = (n) => randomInt(n)) {
 \t\tArray.from({ length: 5 }, () => CODE_CHARS[pick(CODE_CHARS.length)]).join('')
 \t);
 }
+// 第 4 轮审查：以前拿掉空白以后用「包含」比，「#QABCDE7」（别的编号）也算这次的。现在要精确对上：
+// 编号前后不能再接英文字母或数字；字与字之间可以有空白，全形半形、大小写一样。
+const codePattern = (code) =>
+\tnew RegExp(
+\t\t`(?<![A-Z0-9])#\\\\s*Q\\\\s*${code.slice(2).split('').join('\\\\s*')}(?![A-Z0-9])`,
+\t\t'u',
+\t);
 const carriesCode = (content, code) =>
-\tBoolean(code) &&
-\tString(content ?? '')
-\t\t.normalize('NFKC')
-\t\t.toUpperCase()
-\t\t.replace(/\\s+/gu, '')
-\t\t.includes(code);
+\t/^#Q[A-Z0-9]{5}$/u.test(String(code ?? '')) &&
+\tcodePattern(code).test(
+\t\tString(content ?? '')
+\t\t\t.normalize('NFKC')
+\t\t\t.toUpperCase(),
+\t);
 export function withoutCode(content, code) {
 \tif (!code) return String(content ?? '');
 \tconst rest = code.slice(2).split('').join('\\\\s*');
@@ -223,6 +233,39 @@ DISCORD_REGIONS = [
     (OJOU_WAIT_START, OJOU_WAIT_END, OJOU_WAIT_NEW, 6000),
     (OJOU_SEND_START, OJOU_SEND_END, OJOU_SEND_NEW, 2500),
 ]
+THREAD_OLD = """			const thread = await rest.request(
+				'POST',
+				`/channels/${channel_id}/threads`,
+				{
+					name,
+					type: 11,
+				},
+			);
+			if (body)
+				await postMessage(rest, thread.id, {
+					content: body,
+					allowed_mentions: { parse: ['users'] },
+				});"""
+THREAD_NEW = """			// 第 4 轮审查：第一句先过「不准叫大小姐」的关卡（只检查、不送），过了才开讨论串，免得第一句被挡时
+			// 留下一个空的讨论串。讨论串名称在开讨论串那一下检查（被挡就什么都没建）。
+			const first = body
+				? { content: body, allowed_mentions: { parse: ['users'] } }
+				: undefined;
+			if (first && typeof rest.ojousamaPreflight === 'function')
+				await rest.ojousamaPreflight(
+					'POST',
+					`/channels/${channel_id}/messages`,
+					first,
+				);
+			const thread = await rest.request(
+				'POST',
+				`/channels/${channel_id}/threads`,
+				{
+					name,
+					type: 11,
+				},
+			);
+			if (first) await postMessage(rest, thread.id, first);"""
 DISCORD = [
     ("import { listableChannels, staleVisibility } from './privacy-gate.mjs';\n",
      "import { listableChannels, staleVisibility } from './privacy-gate.mjs';\n"
@@ -252,6 +295,7 @@ DISCORD = [
 								)"""),
     ("普通聊天直接回话。'",
      "普通聊天直接回话。不能用来叫 Claude大小姐（@ 她、回覆她的讯息、用「/」开头都会被挡下），要问她用 discord_ask_ojousama。'"),
+    (THREAD_OLD, THREAD_NEW),
 ]
 
 # ---- chat-tools.mjs：翻聊天纪录不收她的话 ----

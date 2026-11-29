@@ -77,6 +77,15 @@ class PortOjouGate(unittest.TestCase):
         self.assertNotIn("open = false", wait, "不再收「紧接着、没人插话」的话")
         self.assertIn("return carriesCode(message.content, code);", wait)
 
+    def test_round4_exact_code_and_thread_preflight(self):
+        # 第 4 轮审查：编号精确比对（不用「包含」）；开讨论串前先验第一句，过了才开。
+        wait = pg.OJOU_WAIT_NEW
+        self.assertNotIn(".includes(code)", wait)
+        self.assertIn("(?![A-Z0-9])", wait)
+        thread = dict(pg.DISCORD).get(pg.THREAD_OLD, "")
+        self.assertIn("rest.ojousamaPreflight(", thread)
+        self.assertLess(thread.index("ojousamaPreflight("), thread.index("/threads`"))
+
     def test_stage_writes_nothing_when_a_joint_is_missing(self):
         index = self.old / pg.PLUGIN / "index.js"
         write(index, index.read_text(encoding="utf-8").replace("rest = new DiscordRest({", "rest = new Other({"))

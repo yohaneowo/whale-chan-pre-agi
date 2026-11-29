@@ -429,6 +429,13 @@ async function play(scene) {
 	let via = 'bridge';
 	const discordFetch = async (url, options = {}) => {
 		const tag = via;
+		// 第 4 轮审查：送讯关卡会先查频道（是不是跟大小姐的私讯）：回一个服务器里的文字频道。
+		const channel = /\/channels\/(\d+)$/.exec(url)?.[1];
+		if ((options.method ?? 'GET') === 'GET' && channel)
+			return new globalThis.Response(
+				JSON.stringify({ id: channel, type: 0, guild_id: GUILD }),
+				{ status: 200, headers: { 'content-type': 'application/json' } },
+			);
 		if (options.method !== 'POST' || !/\/channels\/\d+\/messages$/.test(url))
 			return new globalThis.Response(null, { status: 204 });
 		const form = options.body instanceof globalThis.FormData;
@@ -2700,7 +2707,13 @@ async function sendOriginCheck() {
 		runtime.prepare(chat, CHANNEL, a);
 		const sent = [];
 		const tracked = guard.trackSocialSends(
-			{ request: async () => ({ id: String(nextId++) }) },
+			// 第 4 轮审查：送讯关卡会先查频道，GET 回一个服务器里的文字频道。
+			{
+				request: async (method) =>
+					method === 'GET'
+						? { id: CHANNEL, type: 0, guild_id: GUILD }
+						: { id: String(nextId++) },
+			},
 			(channelId, messageId) => sent.push(messageId),
 		);
 		const tool = guard.socialSendOriginTool(
