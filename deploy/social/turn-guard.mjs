@@ -751,29 +751,17 @@ export function foldSocialReply(events, promptSeq) {
 // 同一个原则）。只有跟工具刚送过的某一则完全相同才略过，比对前只做两种正规化：全形半形（NFKC）、空白
 // （连续的空白当一个；中文、标点旁边的空白，与看不见的格式字元不算）。大小写、表情、千分位、句尾标点都算数。
 // 偶尔多回一句，总比吞掉该说的话好。没有字（只有空白）也算重复；工具没送过字：不算重复。
-const SPACED = /[\p{L}\p{N}]/u;
-const UNSPACED =
-	/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
-const keepsSpace = (before, after) =>
-	SPACED.test(before ?? '') &&
-	SPACED.test(after ?? '') &&
-	!UNSPACED.test(before) &&
-	!UNSPACED.test(after);
-const plainText = (text) => {
-	const chars = [
-		...String(text ?? '')
-			.normalize('NFKC')
-			.replace(/\p{Cf}/gu, '')
-			.replace(/[\p{Z}\s]+/gu, ' ')
-			.trim(),
-	];
-	return chars
-		.filter(
-			(char, index) =>
-				char !== ' ' || keepsSpace(chars[index - 1], chars[index + 1]),
+// 第 6 轮（主人的决定）：不用 NFKC（它会把上标「²」、圈圈数字「①」、全形标点、半形片假名、连字都统一掉）。
+// 现在只做两件事：全形的英文字母与数字转成半形、连续的空白收成一个（头尾的空白拿掉）；其他字元照原样比
+// （标点的全形半形、中文旁边有没有空白、看不见的格式字元都算数）。
+const fullwidthAlnum = /[Ａ-Ｚａ-ｚ０-９]/gu;
+const plainText = (text) =>
+	String(text ?? '')
+		.replace(fullwidthAlnum, (char) =>
+			String.fromCodePoint(char.codePointAt(0) - 0xfee0),
 		)
-		.join('');
-};
+		.replace(/\s+/gu, ' ')
+		.trim();
 export function repeatsToolText(text, sent) {
 	const earlier = (Array.isArray(sent) ? sent : []).map(plainText);
 	if (!earlier.length) return false;
@@ -979,11 +967,18 @@ function fieldsOf(req, payload = req.payload) {
 //   - 查询失败、逾时（guardOjousamaRest 的 lookupMs）也是查不出来。
 const DM_TYPES = new Set([1, 3]);
 const GUILD_TYPES = new Set([0, 2, 4, 5, 10, 11, 12, 13, 14, 15, 16]);
-const SNOWFLAKE = /^\d{1,25}$/u;
+// 第 6 轮：ID 要是合法的 Discord Snowflake：字串、纯数字、17～20 位、不以 0 开头、不超过 64 位元
+// （2015 年 2 月以后的 ID 都至少 17 位）。以前 1～25 位的数字都算，「123」也当成「确定不是她」照送。
+const SNOWFLAKE = /^[1-9]\d{16,19}$/u;
+const MAX_SNOWFLAKE = 2n ** 64n - 1n;
 const isSnowflake = (value) =>
-	typeof value === 'string' && SNOWFLAKE.test(value);
+	typeof value === 'string' &&
+	SNOWFLAKE.test(value) &&
+	BigInt(value) <= MAX_SNOWFLAKE;
 // 从 Discord 回的频道资料算出关卡要的（看不懂就丢错）。
-function infoOf(channel) {
+// 第 6 轮：查回来的频道 ID 要跟要送的频道一样（字串、一字不差），对不上就当成查不出来。
+function infoOf(channel, expectedId) {
+	if (channel?.id !== expectedId) throw new Error('channel id mismatch');
 	const type = channel?.type;
 	if (DM_TYPES.has(type)) {
 		const rows = channel.recipients;
@@ -1006,24 +1001,17 @@ function remember(key, type, info) {
 	if (channelCache.size > 1000)
 		channelCache.delete(channelCache.keys().next().value);
 }
+// 第 6 轮（主人的决定）：不拿开讨论串的回应当频道资料（第 5 轮加的 rememberThread 拿掉）；新讨论串的第一句
+// 照常查这个讨论串是什么，查不到就不送（宁可留下一个空的讨论串，也不自动删讨论串）。
 async function channelInfo(channelId, lookup) {
 	const key = String(channelId);
+	if (!isSnowflake(key)) throw new Error('bad channel id');
 	const hit = channelCache.get(key);
 	if (hit) return hit;
 	const channel = await lookup(`/channels/${key}`);
-	const info = infoOf(channel);
+	const info = infoOf(channel, key);
 	remember(key, channel.type, info);
 	return info;
-}
-// Sol 复验：开讨论串以后，第一句要先查这个新讨论串是什么；查询暂时失败，第一句被挡，就留下空的讨论串。
-// Discord 开好讨论串时回的就是这个讨论串的资料（id、type、guild_id），看得懂就直接记下来，第一句不用再查。
-function rememberThread(result) {
-	try {
-		if (!isSnowflake(result?.id) || ![10, 11, 12].includes(result.type)) return;
-		remember(result.id, result.type, infoOf(result));
-	} catch {
-		/* 看不懂就不记，之后照常查。 */
-	}
 }
 
 // 她在这个频道所在的服务器拥有的身分组（查不到就是 undefined：当成提到的身分组都是她的）。
@@ -1180,14 +1168,11 @@ export function guardOjousamaRest(rest, { lookupMs = 4_000 } = {}) {
 				const send = (b = body, f = form) =>
 					target.request(method, path, b, f, ...more);
 				const verdict = await judge(target, method, path, body, form);
-				const result = verdict.ok
+				return verdict.ok
 					? await send()
 					: await defuse(verdict.req, body, form, verdict.lookup).then(
 							(fixed) => send(fixed.body, fixed.form),
 						);
-				if (outgoingOf(method, path, body, form)?.kind === 'thread')
-					rememberThread(result);
-				return result;
 			};
 		},
 	});

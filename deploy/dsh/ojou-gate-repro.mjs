@@ -3,6 +3,7 @@
 // 修前（leftovers-779af54 副本＝现行 release）每一项都要失败，修后（port_ojou_gate.py stage 做出来的副本）都要通过。
 // 第 4 轮审查（Sol 复验）的几项：leftovers-c3282cc 副本（第 3 轮修完）要失败，这一轮 stage 的副本要通过。
 // 主人的决定与 Sol 复验（第 5 轮）的几项：leftovers-bd0ea06 副本要失败，这一轮 stage 的副本要通过。
+// 第 6 轮（主人的决定：很小的收敛修改）的几项：leftovers-6a443f7 副本要失败，这一轮 stage 的副本要通过。
 //
 //   node deploy/dsh/ojou-gate-repro.mjs --release <副本的 web/node_modules> [--only 关键字]
 import console from 'node:console';
@@ -64,6 +65,7 @@ const gate = tg.guardOjousamaRest ?? ((rest) => rest);
 // 假 Discord：记下送了什么（发问的编号从内容抓出来，answers 里的「{code}」换成这次的编号）。
 // 第 5 轮：channels 是另外几个频道的 GET 回应；failGets 是「这个路径前几次 GET 失败」；threadInfo：开讨论串时
 // 像真的 Discord 一样回 type 与 guild_id；threadId：开出来的讨论串（关卡会记住查过的频道，每项用新的）。answers 里的「{wcode}」换成全形的编号。
+// 第 6 轮：answers 也可以是函式（第几次轮询 → 这次回的讯息），模拟她分几次说、系统讯息夹在中间。
 const wide = (text) =>
 	text.replace(/[#A-Z0-9]/gu, (char) =>
 		String.fromCodePoint(char.codePointAt(0) + 0xfee0),
@@ -80,6 +82,7 @@ function fakeDiscord({
 } = {}) {
 	const posts = [];
 	let code = '';
+	let polls = 0;
 	return {
 		posts,
 		roles2,
@@ -127,7 +130,9 @@ function fakeDiscord({
 						author: { id: BOT, bot: true },
 					};
 				if (route.startsWith(`/channels/${CHANNEL}/messages?after=`))
-					return answers.map((row) => ({
+					return (
+						typeof answers === 'function' ? answers(++polls) : answers
+					).map((row) => ({
 						...row,
 						content: row.content
 							.replace('{code}', code)
@@ -915,8 +920,8 @@ check(
 		const problems = [];
 		if (tg.repeatsToolText('要不要去？', ['要不要去']))
 			problems.push('「要不要去？」被当成跟「要不要去」一样（问号被吞掉）');
-		if (!tg.repeatsToolText('真的嗎？', ['真的嗎?']))
-			problems.push('（前提）只差全形半形的问号照旧算重复');
+		if (!tg.repeatsToolText('真的嗎？ ２', ['真的嗎？  2']))
+			problems.push('（前提）只差全形数字与空白照旧算重复');
 		return problems;
 	},
 );
@@ -992,7 +997,7 @@ check(
 			if (tg.repeatsToolText(text, tool))
 				problems.push(`「${text}」被当成重复吞掉了`);
 		const same = ['已經傳了，有 25 個質數'];
-		for (const text of ['已經傳了，有 25 個質數', '已經傳了,有２５個質數'])
+		for (const text of ['已經傳了，有 25 個質數', '已經傳了，有 ２５  個質數'])
 			if (!tg.repeatsToolText(text, same))
 				problems.push(`（前提）一字不差的「${text}」要略过`);
 		return problems;
@@ -1061,68 +1066,84 @@ check(
 );
 
 check(
-	'Sol 复验：开讨论串后新讨论串的查询暂时失败，不会留下空的讨论串',
+	'第 6 轮（主人的决定）：不自动删讨论串；新讨论串查不到时第一句不送、讨论串留着、照实说',
 	async () => {
 		const problems = [];
 		const NEW_THREAD = '7100000000000000001';
-		const NEW_THREAD2 = '7100000000000000002';
-		// 1. Discord 开讨论串时回了 type 与 guild_id：关卡记下来，第一句不用再查，照送。
-		{
-			const discord = fakeDiscord({
-				threadInfo: true,
-				threadId: NEW_THREAD,
-				failGets: { [`/channels/${NEW_THREAD}`]: 1 },
+		// Discord 开讨论串时回了 type 与 guild_id，新讨论串的查询又失败：第一句不送（不拿回应当频道资料），
+		// 也不删讨论串，工具照实说讨论串开了、第一句没送出去。
+		const discord = fakeDiscord({
+			threadInfo: true,
+			threadId: NEW_THREAD,
+			failGets: { [`/channels/${NEW_THREAD}`]: 5 },
+		});
+		const env = await setup(discord);
+		try {
+			const out = await env.call('discord_create_thread', {
+				channel_id: CHANNEL,
+				name: '狗',
+				content: '這是什麼狗',
 			});
-			const env = await setup(discord);
+			if (discord.posts.some((row) => row.method === 'DELETE'))
+				problems.push('讨论串被自动删掉了');
+			if (
+				discord.posts.some(
+					(row) => row.route === `/channels/${NEW_THREAD}/messages`,
+				)
+			)
+				problems.push(
+					'新讨论串查不到，第一句却送出去了（拿开讨论串的回应当频道资料）',
+				);
+			if (out.ok) problems.push('第一句没送出去，工具却说成功了');
+			if (!String(out.message).includes('已經開了'))
+				problems.push(
+					'没说讨论串已经开了：' + String(out.message).slice(0, 160),
+				);
+		} finally {
+			env.cleanup();
+		}
+		// 开讨论串的回应没带型别、新讨论串又查不到：第 5 轮会把讨论串删掉；现在留着。
+		{
+			const THREAD3 = '7100000000000000003';
+			const discord = fakeDiscord({
+				threadId: THREAD3,
+				failGets: { [`/channels/${THREAD3}`]: 5 },
+			});
+			const env3 = await setup(discord);
 			try {
-				const out = await env.call('discord_create_thread', {
+				await env3.call('discord_create_thread', {
 					channel_id: CHANNEL,
 					name: '狗',
 					content: '這是什麼狗',
 				});
-				if (
-					!out.ok ||
-					!discord.posts.some(
-						(row) => row.route === `/channels/${NEW_THREAD}/messages`,
-					)
-				)
-					problems.push(
-						'讨论串开好了，第一句却因为查询暂时失败没送：' +
-							String(out.message).slice(0, 120),
-					);
+				if (discord.posts.some((row) => row.method === 'DELETE'))
+					problems.push('第一句没送出去，讨论串被自动删掉了');
 			} finally {
-				env.cleanup();
+				env3.cleanup();
 			}
 		}
-		// 2. 回的资料看不懂、查询又失败：第一句不送，开好的讨论串要删掉（不留空的）。
-		{
-			const discord = fakeDiscord({
-				threadId: NEW_THREAD2,
-				failGets: { [`/channels/${NEW_THREAD2}`]: 5 },
+		// 查得到就照送（前提）。
+		const env2 = await setup(
+			fakeDiscord({
+				threadId: '7100000000000000002',
+				channels: {
+					'/channels/7100000000000000002': {
+						id: '7100000000000000002',
+						guild_id: GUILD,
+						type: 11,
+					},
+				},
+			}),
+		);
+		try {
+			const out = await env2.call('discord_create_thread', {
+				channel_id: CHANNEL,
+				name: '狗',
+				content: '這是什麼狗',
 			});
-			const env = await setup(discord);
-			try {
-				const out = await env.call('discord_create_thread', {
-					channel_id: CHANNEL,
-					name: '狗',
-					content: '這是什麼狗',
-				});
-				const made = discord.posts.some((row) =>
-					row.route.endsWith('/threads'),
-				);
-				const removed = discord.posts.some(
-					(row) =>
-						row.method === 'DELETE' && row.route === `/channels/${NEW_THREAD2}`,
-				);
-				const said = discord.posts.some(
-					(row) => row.route === `/channels/${NEW_THREAD2}/messages`,
-				);
-				if (made && !said && !removed)
-					problems.push('第一句没送出去，讨论串却留着（空的讨论串）');
-				if (!said && out.ok) problems.push('第一句没送出去，工具却说成功了');
-			} finally {
-				env.cleanup();
-			}
+			if (!out.ok) problems.push('（前提）查得到的讨论串第一句要照送');
+		} finally {
+			env2.cleanup();
 		}
 		return problems;
 	},
@@ -1233,6 +1254,188 @@ check(
 					problems.push('精确回覆跟只带编号的话被并在一起');
 				if (!text.includes('柴犬'))
 					problems.push('（前提）精确回覆要收：' + text.slice(0, 120));
+			}
+		} finally {
+			mock.restoreAll();
+		}
+		return problems;
+	},
+);
+
+// ---- 第 6 轮（主人的决定，2026-11-29）：leftovers-6a443f7 副本每一项都要失败，这一轮的副本都要通过 ----
+check(
+	'第 6 轮：私讯收件人 ID 不是合法的 Snowflake、查回来的频道 ID 对不上：一律不送（工具和桥接）',
+	async () => {
+		const problems = [];
+		const channels = {
+			'/channels/6200000000000000001': {
+				id: '6200000000000000001',
+				type: 1,
+				recipients: [{ id: '123' }],
+			},
+			'/channels/6200000000000000002': {
+				id: '6200000000000000002',
+				type: 1,
+				recipients: [{ id: '18446744073709551616' }],
+			},
+			// 查回来的是别的频道。
+			'/channels/6200000000000000003': {
+				id: DM_FRIEND,
+				type: 1,
+				recipients: [{ id: FRIEND }],
+			},
+		};
+		for (const route of Object.keys(channels)) {
+			const id = route.slice('/channels/'.length);
+			const discord = fakeDiscord({ channels });
+			const env = await setup(discord);
+			try {
+				const out = await env.call('discord_send_message', {
+					channel_id: id,
+					content: '嗨，在嗎',
+				});
+				if (out.ok || discord.posts.length)
+					problems.push(
+						`工具送到 ${id}（${JSON.stringify(channels[route])}）了`,
+					);
+			} finally {
+				env.cleanup();
+			}
+			const bridge = fakeDiscord({ channels });
+			await gate(bridge)
+				.request('POST', `/channels/${id}/messages`, { content: '嗨' })
+				.catch(() => {});
+			if (bridge.posts.length) problems.push(`桥接送到 ${id} 了`);
+		}
+		// 开私讯：recipient_id 不是合法的 Snowflake 不开。
+		const dm = fakeDiscord();
+		await gate(dm)
+			.request('POST', '/users/@me/channels', { recipient_id: '123' })
+			.catch(() => {});
+		if (dm.posts.length) problems.push('recipient_id「123」的私讯开了');
+		// 合法、对得上的照送（前提）。
+		const discord = fakeDiscord();
+		const env = await setup(discord);
+		try {
+			const out = await env.call('discord_send_message', {
+				channel_id: DM_FRIEND,
+				content: '嗨',
+			});
+			if (!out.ok) problems.push('（前提）跟群友的私讯要照送');
+		} finally {
+			env.cleanup();
+		}
+		return problems;
+	},
+);
+
+check(
+	'第 6 轮：重复判断只统一空白与全形半形英数字（上标、圈圈数字、全形标点、半形片假名不统一）',
+	async () => {
+		const problems = [];
+		for (const [text, tool] of [
+			['答案是 x²', ['答案是 x2']],
+			['選 ①', ['選 1']],
+			['真的嗎？', ['真的嗎?']],
+			['ｶﾞ', ['ガ']],
+		])
+			if (tg.repeatsToolText(text, tool))
+				problems.push(`「${text}」被当成跟「${tool[0]}」一样吞掉了`);
+		if (!tg.repeatsToolText(' 總共　ＡＢ１２  元 ', ['總共 AB12 元']))
+			problems.push('（前提）只差全形英数字与连续空白要算重复');
+		return problems;
+	},
+);
+
+check(
+	'第 6 轮：编号只拿掉我们加的那个编号本身，「編號」两个字与其他文字不动',
+	async () => {
+		const problems = [];
+		fakeClock();
+		try {
+			const quoted = (n, content) => ({
+				...her(n, content),
+				type: 19,
+				message_reference: { type: 0, message_id: ASK, channel_id: CHANNEL },
+			});
+			const discord = fakeDiscord({
+				answers: [quoted(1, '請看編號 {code} 的說明：那是柴犬')],
+			});
+			const env = await setup(discord);
+			try {
+				const out = await env.call('discord_ask_ojousama', {
+					image: env.image,
+					question: '這是什麼狗',
+				});
+				const text = String(out.message);
+				if (!text.includes('請看編號 的說明：那是柴犬'))
+					problems.push('「編號」两个字被一起删掉了：' + text.slice(0, 160));
+				if (text.includes(discord.code))
+					problems.push('（前提）编号本身要拿掉：' + text.slice(0, 160));
+			} finally {
+				env.cleanup();
+			}
+		} finally {
+			mock.restoreAll();
+		}
+		return problems;
+	},
+);
+
+check(
+	'第 6 轮：等大小姐回答时跳过系统讯息（钉选通知、成员加入），轮询换组时不提早结束',
+	async () => {
+		const problems = [];
+		fakeClock();
+		try {
+			const ask = async (answers) => {
+				const discord = fakeDiscord({ answers });
+				const env = await setup(discord);
+				try {
+					const out = await env.call('discord_ask_ojousama', {
+						image: env.image,
+						question: '這是什麼狗',
+					});
+					return String(out.message);
+				} finally {
+					env.cleanup();
+				}
+			};
+			const quoted = (n, content) => ({
+				...her(n, content),
+				type: 19,
+				message_reference: { type: 0, message_id: ASK, channel_id: CHANNEL },
+			});
+			// 她钉选了这次发问（type 6，挂着指向发问的 message_reference）、她加入（type 7，内容刚好有编号）。
+			const pin = {
+				...her(1, ''),
+				type: 6,
+				message_reference: { message_id: ASK, channel_id: CHANNEL },
+			};
+			const join = { ...her(2, '{code}'), type: 7 };
+			{
+				const text = await ask((poll) =>
+					poll < 4 ? [pin, join] : [pin, join, quoted(3, '那是柴犬')],
+				);
+				if (!text.includes('柴犬'))
+					problems.push(
+						'系统讯息让等待提早结束（没等到她的回答）：' + text.slice(0, 160),
+					);
+			}
+			// 先只有带编号的话，下一轮多了精确回覆（换组），再下一轮精确回覆又多一则：都要收到。
+			{
+				const code = her(1, '狐狸 {code}');
+				const text = await ask((poll) =>
+					poll === 1
+						? [code]
+						: poll === 2
+							? [code, quoted(2, '那是柴犬')]
+							: [code, quoted(2, '那是柴犬'), quoted(3, '還是幼犬')],
+				);
+				if (!text.includes('柴犬') || !text.includes('幼犬'))
+					problems.push(
+						'轮询换组时提早结束（第二则精确回覆没收到）：' + text.slice(0, 160),
+					);
 			}
 		} finally {
 			mock.restoreAll();

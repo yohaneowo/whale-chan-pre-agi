@@ -125,19 +125,97 @@ console.log(JSON.stringify(out));
             "那是柴犬",
             "那是柴犬（我看耳朵）",
             "那是柴犬。",
-            "那是柴犬",
+            "那是柴犬 編號 #Q ABCDE",  # 第 6 轮：只拿掉一字不差的编号，「編號」与中间有空白的都不动
             0,
             "柴犬",
             "狐狸 #QABCDE|還有 " + "＃ＱＡＢＣＤＥ",
             1,
         ])
 
-    def test_round5_thread_removed_when_first_line_fails(self):
-        # 第 5 轮（Sol 复验）：开好讨论串以后第一句没送出去（例如新讨论串的查询暂时失败），把讨论串删掉，不留空的。
+    def run_wait_snippet(self, body):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有 node")
+        stub = (
+            "const OJOUSAMA = { id: '9', perHour: 6, waitMs: 1e9 };\n"
+            "const randomInt = (n) => 0;\n"
+            "const sleep = async () => {};\n"
+            "const oldestFirst = (a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1);\n"
+        )
+        path = self.tmp / "wait6.mjs"
+        write(path, stub + pg.OJOU_WAIT_NEW + body)
+        result = subprocess.run([node, str(path)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_round6_thread_never_deleted(self):
+        # 第 6 轮（主人的决定）：不自动删讨论串；先验第一句、验过才开（第 4 轮就有）。
         thread = dict(pg.DISCORD).get(pg.THREAD_OLD, "")
-        after = thread[thread.index("/threads`"):]
-        self.assertIn("'DELETE'", after)
-        self.assertLess(after.index("postMessage(rest, thread.id, first)"), after.index("'DELETE'"))
+        self.assertNotIn("DELETE", thread)
+        self.assertNotIn("DELETE", pg.OJOU_WAIT_NEW + pg.OJOU_SEND_NEW)
+        self.assertLess(thread.index("ojousamaPreflight("), thread.index("/threads`"))
+
+    def test_round6_only_our_exact_code_is_removed(self):
+        # 第 6 轮：只拿掉我们发问时加的那个编号本身（#Q＋5 个字，全形也认），「編號」两个字和其他文字都不动。
+        out = self.run_wait_snippet(r"""
+const code = '#QABCDE';
+const wide = (t) => t.replace(/[#A-Z0-9]/gu, (c) => String.fromCodePoint(c.codePointAt(0) + 0xfee0));
+console.log(JSON.stringify([
+  withoutCode('請看編號 #QABCDE 的說明', code),
+  withoutCode('編號：#QABCDE 那是柴犬', code),
+  withoutCode('那是柴犬（編號 #QABCDE）', code),
+  withoutCode('那是柴犬 #Q ABCDE', code),
+  withoutCode('那是柴犬 #qabcde', code),
+  withoutCode('那是柴犬（#QABCDE）', code),
+  withoutCode('那是柴犬 ' + wide(code), code),
+  withoutCode('訂單編號 123，那是柴犬 #QABCDE', code),
+]));
+""")
+        self.assertEqual(out, [
+            "請看編號 的說明",
+            "編號： 那是柴犬",
+            "那是柴犬（編號）",
+            "那是柴犬 #Q ABCDE",
+            "那是柴犬 #qabcde",
+            "那是柴犬",
+            "那是柴犬",
+            "訂單編號 123，那是柴犬",
+        ])
+
+    def test_round6_wait_skips_system_messages_and_group_switch(self):
+        # 第 6 轮：系统讯息（钉选通知 type 6、成员加入 type 7……）不算她的回答，也不能让等待提早结束；
+        # 轮询换组（先只有带编号的，后来有了精确回覆）不算「没有新的」，要再等一轮。
+        out = self.run_wait_snippet(r"""
+const code = '#QABCDE';
+const her = (id, content, extra = {}) => ({ id, channel_id: '5', author: { id: '9' }, content, ...extra });
+const quoted = (id, content) => her(id, content, { type: 19, message_reference: { message_id: '10', channel_id: '5' } });
+const pin = her('11', '', { type: 6, message_reference: { message_id: '10', channel_id: '5' } });
+const join = her('12', '#QABCDE', { type: 7 });
+const run = async (polls) => {
+  let n = 0;
+  const rest = { request: async () => polls[Math.min(n++, polls.length - 1)] };
+  const answer = await waitForOjousama(rest, '5', '10', code);
+  return { answer, polls: n };
+};
+const out = [];
+// 1. 钉选通知（指着这次发问）与成员加入（内容刚好有编号）：不算，等到她真的回答。
+out.push(await run([[pin, join], [pin, join], [pin, join, quoted('13', '柴犬')], [pin, join, quoted('13', '柴犬')]]));
+// 2. 先只有带编号的，下一轮多了精确回覆（换组），再下一轮精确回覆又多一则：都要收。
+out.push(await run([
+  [her('14', '狐狸 #QABCDE')],
+  [her('14', '狐狸 #QABCDE'), quoted('15', '柴犬')],
+  [her('14', '狐狸 #QABCDE'), quoted('15', '柴犬'), quoted('16', '是幼犬')],
+  [her('14', '狐狸 #QABCDE'), quoted('15', '柴犬'), quoted('16', '是幼犬')],
+]));
+// 3. ojousamaReplies 本身也不收系统讯息。
+out.push(ojousamaReplies([pin, join], '10', { channelId: '5', code }).length);
+console.log(JSON.stringify(out));
+""")
+        self.assertEqual(out, [
+            {"answer": ["柴犬"], "polls": 4},
+            {"answer": ["柴犬", "是幼犬"], "polls": 4},
+            0,
+        ])
 
     def test_stage_writes_nothing_when_a_joint_is_missing(self):
         index = self.old / pg.PLUGIN / "index.js"

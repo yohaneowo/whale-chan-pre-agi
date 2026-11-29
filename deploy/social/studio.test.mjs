@@ -538,7 +538,12 @@ test('工具送讯照「是哪则讯息送出的」记帐：挂回复算被回�
 		{
 			request: async (method, path, body) => {
 				// 第 4 轮审查：关卡会先查频道（是不是跟大小姐的私讯），GET 回一个服务器里的文字频道。
-				if (method === 'GET') return { id: '1', type: 0, guild_id: '1' };
+				if (method === 'GET')
+					return {
+						id: String(path).split('/')[2],
+						type: 0,
+						guild_id: '1000000000000000004',
+					};
 				if (body?.content === 'slow') await slow;
 				return { id: 's-' + sent.length + '-' + (body?.content ?? 'form') };
 			},
@@ -547,21 +552,33 @@ test('工具送讯照「是哪则讯息送出的」记帐：挂回复算被回�
 	);
 	const origin = (messageId) => ({
 		sessionId: 'chat',
-		channelId: '51',
+		channelId: '1000000000000000051',
 		messageId,
 	});
 	let late;
 	await runSocialTurn(
-		{ channelId: '51', messageId: 'A', beginTyping, timer: timers.timer },
+		{
+			channelId: '1000000000000000051',
+			messageId: 'A',
+			beginTyping,
+			timer: timers.timer,
+		},
 		async () => {
 			late = runWithSocialSendOrigin(origin('A'), () =>
-				rest.request('POST', '/channels/51/messages', { content: 'slow' }),
+				rest.request('POST', '/channels/1000000000000000051/messages', {
+					content: 'slow',
+				}),
 			);
 			return { chunks: [], files: [] };
 		},
 	);
 	await runSocialTurn(
-		{ channelId: '51', messageId: 'B', beginTyping, timer: timers.timer },
+		{
+			channelId: '1000000000000000051',
+			messageId: 'B',
+			beginTyping,
+			timer: timers.timer,
+		},
 		async () => {
 			release();
 			await late;
@@ -574,25 +591,37 @@ test('工具送讯照「是哪则讯息送出的」记帐：挂回复算被回�
 				}),
 			);
 			await runWithSocialSendOrigin(origin('B'), () =>
-				rest.request('POST', '/channels/51/messages', {}, form),
+				rest.request(
+					'POST',
+					'/channels/1000000000000000051/messages',
+					{},
+					form,
+				),
 			);
 			await runWithSocialSendOrigin(origin('B'), () =>
-				rest.request('POST', '/channels/51/messages', { content: 'b' }),
+				rest.request('POST', '/channels/1000000000000000051/messages', {
+					content: 'b',
+				}),
 			);
 			// 没有来源、也没挂回复（不是工具送的）：不归给此刻在跑的 B。
-			await rest.request('POST', '/channels/51/messages', { content: '?' });
+			await rest.request('POST', '/channels/1000000000000000051/messages', {
+				content: '?',
+			});
 			// 来源是别的频道：不算。
 			await runWithSocialSendOrigin(
 				{ sessionId: 'chat', channelId: '99', messageId: 'B' },
-				() => rest.request('POST', '/channels/51/messages', { content: 'x' }),
+				() =>
+					rest.request('POST', '/channels/1000000000000000051/messages', {
+						content: 'x',
+					}),
 			);
 			return { chunks: [], files: [] };
 		},
 	);
 	assert.deepEqual(sent, [
-		['51', 'A'],
-		['51', '1000000000000000042'],
-		['51', 'B'],
+		['1000000000000000051', 'A'],
+		['1000000000000000051', '1000000000000000042'],
+		['1000000000000000051', 'B'],
 	]);
 });
 
@@ -604,9 +633,13 @@ test('A 的工具跨轮才发出、没挂回复：照发送来源算给 A，不�
 	const rest = trackSocialSends(
 		// 第 4 轮审查：关卡会先查频道（是不是跟大小姐的私讯），GET 回一个服务器里的文字频道。
 		{
-			request: async (method) =>
+			request: async (method, path) =>
 				method === 'GET'
-					? { id: '1', type: 0, guild_id: '1' }
+					? {
+							id: String(path).split('/')[2],
+							type: 0,
+							guild_id: '1000000000000000004',
+						}
 					: { id: 'sent-1' },
 		},
 		(channelId, messageId) => sent.push(messageId),
@@ -622,14 +655,14 @@ test('A 的工具跨轮才发出、没挂回复：照发送来源算给 A，不�
 				assert.equal(this.name, 'discord_send_message', '保留原本的 this');
 				assert.equal(exec.agent.id, 'chat');
 				await ready;
-				return rest.request('POST', '/channels/51/messages', {
+				return rest.request('POST', '/channels/1000000000000000051/messages', {
 					content: args.content,
 				});
 			},
 		},
 		(exec) => ({
 			sessionId: exec.agent.id,
-			channelId: '51',
+			channelId: '1000000000000000051',
 			messageId: current,
 		}),
 	);
@@ -637,7 +670,7 @@ test('A 的工具跨轮才发出、没挂回复：照发送来源算给 A，不�
 	current = 'B';
 	await runSocialTurn(
 		{
-			channelId: '51',
+			channelId: '1000000000000000051',
 			messageId: 'B',
 			beginTyping: () => () => {},
 			timer: timers.timer,
@@ -655,7 +688,9 @@ test('A 的工具跨轮才发出、没挂回复：照发送来源算给 A，不�
 		{
 			name: 't',
 			execute: () =>
-				rest.request('POST', '/channels/51/messages', { content: 'y' }),
+				rest.request('POST', '/channels/1000000000000000051/messages', {
+					content: 'y',
+				}),
 		},
 		() => {
 			throw new Error('坏了');

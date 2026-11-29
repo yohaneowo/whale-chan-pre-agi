@@ -321,8 +321,8 @@ test('工具送讯来源：工具一开始执行时取宿主核对过的本轮�
 	const rest = trackSocialSends(
 		// 第 4 轮审查：关卡会先查频道（是不是跟大小姐的私讯），GET 回一个服务器里的文字频道。
 		{
-			request: async (method) =>
-				method === 'GET' ? { id: '1', type: 0, guild_id: '1' } : { id: '1' },
+			request: async (method, path) =>
+				method === 'GET' ? { id: String(path).split('/')[2], type: 0, guild_id: '1000000000000000004' } : { id: '1' },
 		},
 		(channelId, messageId) => sent.push(messageId),
 	);
@@ -3444,21 +3444,21 @@ test('runSocialTurn：「正在输入」任何情况都熄灯，期限到了不�
 	const sent = [];
 	const rest = trackSocialSends(
 		// 第 4 轮审查：关卡会先查频道（是不是跟大小姐的私讯），GET 回一个服务器里的文字频道。
-		{ request: async (method, path) => method === 'GET' ? { id: '1', type: 0, guild_id: '1' } : ({ id: path.includes('typing') ? undefined : 's1' }) },
+		{ request: async (method, path) => method === 'GET' ? { id: String(path).split('/')[2], type: 0, guild_id: '1000000000000000004' } : ({ id: path.includes('typing') ? undefined : 's1' }) },
 		(channelId, messageId, id) => sent.push([channelId, messageId, id]),
 	);
-	const origin = { sessionId: 'chat', channelId: '42', messageId: 'm4' };
-	await runSocialTurn({ channelId: '42', messageId: 'm4', beginTyping, timer }, async () => {
+	const origin = { sessionId: 'chat', channelId: '1000000000000000042', messageId: 'm4' };
+	await runSocialTurn({ channelId: '1000000000000000042', messageId: 'm4', beginTyping, timer }, async () => {
 		await runWithSocialSendOrigin(origin, async () => {
-			await rest.request('POST', '/channels/42/messages', {});
-			await rest.request('POST', '/channels/43/messages', {});
-			await rest.request('POST', '/channels/42/typing');
+			await rest.request('POST', '/channels/1000000000000000042/messages', {});
+			await rest.request('POST', '/channels/1000000000000000043/messages', {});
+			await rest.request('POST', '/channels/1000000000000000042/typing');
 		});
-		await rest.request('POST', '/channels/42/messages', {});
+		await rest.request('POST', '/channels/1000000000000000042/messages', {});
 		return { chunks: [], files: [] };
 	});
-	await rest.request('POST', '/channels/42/messages', {});
-	assert.deepEqual(sent, [['42', 'm4', 's1']]);
+	await rest.request('POST', '/channels/1000000000000000042/messages', {});
+	assert.deepEqual(sent, [['1000000000000000042', 'm4', 's1']]);
 });
 
 test('errorTrace 只留错误类别、状态码与堆疊位置，不带错误内文', async () => {

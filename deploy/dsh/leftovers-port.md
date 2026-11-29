@@ -87,6 +87,18 @@
 
 测试（修前全部失败、修后全部通过）：`ojousama-gate.test.mjs`「主人的决定」「开讨论串：Discord 回的新讨论串资料记下来」、`leftovers.test.mjs`「第 4 条（主人的决定）」、`test_port_ojou_gate.py` 的 `test_round5_code_forward_and_precise_only`（用 node 跑补丁里的程式）、`test_round5_thread_removed_when_first_line_fails`；正式版副本 `ojou-gate-repro.mjs` 多 5 项（`leftovers-bd0ea06` 的副本 5 项失败，这一轮的副本全过）。照主人的决定，以前「只差句尾标点、表情、千分位也算重复」的几个断言改成照送（`leftovers.test.mjs` 第 4 条那几项、`leftovers-repro.mjs` 第 4 条、`ojou-gate-repro.mjs` 第 4 轮问号那项的前提）。
 
+### 第 6 轮：主人决定的收敛小修改（2026-11-29）
+
+一样用 `port_ojou_gate.py` 从现行 `…-l779` 往上叠（还是只差那 5 个档）。
+
+- **不自动删讨论串**：拿掉第 5 轮的 `DELETE`（`discord_create_thread` 第一句没送出去就照实说「討論串已經開了，第一句沒送出去」）与 `rememberThread`（不拿开讨论串的回应当频道资料，第一句照常查新讨论串，查不到就不送）。先验第一句、验过才开（第 4 轮）照旧。宁可留下空的讨论串，也不冒险删掉别人的话。
+- **ID 要是合法的 Snowflake、频道要对得上**：`isSnowflake` 只认字串、纯数字、17～20 位、不以 0 开头、不超过 2⁶⁴−1；私讯收件人、`recipient_id`、`guild_id`、要送的频道 ID 都照这个。查回来的频道 `id` 跟要送的频道不一样（或没有、是数字）就当成查不出来、不送。
+- **重复判断只统一空白与全形英数字**：`repeatsToolText` 不用 NFKC 了，只把全形英数字转成半形、连续空白收成一个；上标、圈圈数字、全形标点、半形片假名、连字、中文旁的空白、看不见的格式字元都照原样比（多回一句，不吞掉该说的话）。
+- **只拿掉我们加的编号**：`withoutCode` 只拿掉一字不差的 `#Q＋5 个字`（每个字可以是全形，前后不接英数字）；前面的「編號」、冒号、其他文字都不动；括号里只有编号的连括号一起拿掉。中间有空白（`#Q ABCDE`）或小写的不拿掉（会留在交回去的话里，不会删到她的字）。
+- **等她回答时跳过系统讯息**：`ojousamaReplies` 只收 `type` 0 与 19（钉选通知 type 6 会挂着指向发问的 `message_reference`，以前被当成精确回覆、空的答案让等待提早结束）；`waitForOjousama` 要连续两轮是同一组讯息（同样的 id）才算说完，换组（只带编号的→精确回覆）不算。
+
+测试（修前全部失败、修后全部通过）：`ojousama-gate.test.mjs` 两项「第 6 轮」、`leftovers.test.mjs`「第 4 条（第 6 轮）」、`test_port_ojou_gate.py` 的 `test_round6_*` 三项；正式版副本 `ojou-gate-repro.mjs` 多 5 项（`leftovers-6a443f7` 的副本 5 项失败，这一轮的副本全过）。照主人的决定，以前「全形标点、中文旁的空白算一样」的断言改成照送；`social.test.mjs`、`studio.test.mjs`、`leftovers.test.mjs` 里用「42」「51」「77」这类短 ID 的假 Discord 改成合法的 Snowflake（假的频道查询照路径回 `id`）。
+
 ## 第 10 条：按服务器分工作区（没做）
 
 要真的分开，不只是换资料夹：

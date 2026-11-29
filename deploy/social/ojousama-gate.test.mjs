@@ -602,20 +602,22 @@ test('主人的决定：私讯的收件人有一点不确定（看不懂的 ID�
 	assert.equal(ok.sent.length, 2);
 });
 
-// Sol 复验：开讨论串时，新讨论串的查询如果暂时失败，第一句被挡下，留下空的讨论串。
-// 现在关卡记住 Discord 开好讨论串时回的频道资料（在哪个服务器、是讨论串），第一句不用再查。
-test('开讨论串：Discord 回的新讨论串资料记下来，第一句不用再查（查询暂时失败也不会留下空的讨论串）', async () => {
+// 主人的决定（2026-11-29，第 6 轮）：不自动删讨论串，也不拿开讨论串的回应当频道资料（第 5 轮加的都拿掉）。
+// 第一句照常查新讨论串是什么；查不到就不送（宁可留下一个空的讨论串，也不冒险删掉别人的话）。
+test('第 6 轮：开讨论串的回应不记成频道资料；第一句照常查新讨论串，查不到就不送', async () => {
 	const { guardOjousamaRest } = await import('./turn-guard.mjs');
-	const NEW_THREAD = '7100000000000000001';
+	const NEW_THREAD = '7100000000000000003';
 	const sent = [];
+	const gets = [];
 	const rest = {
 		async request(method, path, body) {
 			if (method === 'GET') {
+				gets.push(path);
 				if (path === `/channels/${CHANNEL}`)
 					return { id: CHANNEL, guild_id: GUILD, type: 0 };
 				throw new Error(`discord REST GET ${path} failed: 503`);
 			}
-			sent.push(path);
+			sent.push(`${method} ${path}`);
 			if (path.endsWith('/threads'))
 				return { id: NEW_THREAD, guild_id: GUILD, type: 11, name: body.name };
 			return { id: '9000000000000000002', content: body?.content ?? '' };
@@ -627,12 +629,112 @@ test('开讨论串：Discord 回的新讨论串资料记下来，第一句不用
 			name: '狗',
 			type: 11,
 		});
-		await gated.request('POST', `/channels/${NEW_THREAD}/messages`, {
-			content: '這是什麼狗',
-		});
+		await assert.rejects(
+			gated.request('POST', `/channels/${NEW_THREAD}/messages`, {
+				content: '這是什麼狗',
+			}),
+			/查不到/u,
+		);
 	});
-	assert.deepEqual(sent, [
-		`/channels/${CHANNEL}/threads`,
-		`/channels/${NEW_THREAD}/messages`,
-	]);
+	assert.ok(gets.includes(`/channels/${NEW_THREAD}`), '第一句要查新讨论串');
+	assert.deepEqual(sent, [`POST /channels/${CHANNEL}/threads`]);
+});
+
+// 第 6 轮：收件人或频道的 ID 要是合法的 Discord Snowflake（纯数字字串、17～20 位、不超过 64 位元、不以 0 开头），
+// 查回来的频道 ID 要跟要送的频道一样，否则不送。
+test('第 6 轮：私讯收件人 ID 不是合法的 Snowflake、查回来的频道 ID 对不上：一律不送', async () => {
+	const { guardOjousamaRest } = await import('./turn-guard.mjs');
+	const FRIEND = '1000000000000000006';
+	const odd = {
+		// 收件人 ID 太短、太长、超过 64 位元、0 开头、带空白。
+		'6200000000000000001': { type: 1, recipients: [{ id: '123' }] },
+		'6200000000000000002': {
+			type: 1,
+			recipients: [{ id: '123456789012345678901' }],
+		},
+		'6200000000000000003': {
+			type: 1,
+			recipients: [{ id: '18446744073709551616' }],
+		},
+		'6200000000000000004': {
+			type: 1,
+			recipients: [{ id: '0000000000000000006' }],
+		},
+		'6200000000000000005': {
+			type: 1,
+			recipients: [{ id: ` ${FRIEND}` }],
+		},
+	};
+	const rows = Object.fromEntries(
+		Object.entries(odd).map(([id, channel]) => [
+			`/channels/${id}`,
+			{ id, ...channel },
+		]),
+	);
+	// 查回来的是别的频道、没有 ID、ID 是数字。
+	rows['/channels/6200000000000000006'] = {
+		id: DM_FRIEND,
+		type: 1,
+		recipients: [{ id: FRIEND }],
+	};
+	rows['/channels/6200000000000000007'] = {
+		type: 1,
+		recipients: [{ id: FRIEND }],
+	};
+	rows['/channels/6200000000000000008'] = {
+		id: Number('6200000000000000008'),
+		type: 1,
+		recipients: [{ id: FRIEND }],
+	};
+	rows['/channels/6200000000000000009'] = {
+		id: CHANNEL,
+		guild_id: GUILD,
+		type: 0,
+	};
+	// 要送的频道本身不是合法的 ID（查回来的看起来没问题也不送）。
+	rows['/channels/123'] = { id: '123', type: 1, recipients: [{ id: FRIEND }] };
+	const fake = fakeRest(rows);
+	const gated = guardOjousamaRest(fake);
+	for (const route of Object.keys(rows)) {
+		const id = route.slice('/channels/'.length);
+		await assert.rejects(
+			asTool(() =>
+				gated.request('POST', `/channels/${id}/messages`, { content: '嗨' }),
+			),
+			/查不到/u,
+			`工具 ${id}`,
+		);
+		await assert.rejects(
+			gated.request('POST', `/channels/${id}/messages`, { content: '嗨' }),
+			/查不到/u,
+			`桥接 ${id}`,
+		);
+	}
+	// 开私讯：recipient_id 不是合法的 Snowflake 不开。
+	for (const recipient of [
+		'123',
+		'123456789012345678901',
+		'18446744073709551616',
+		'0000000000000000006',
+		`${FRIEND} `,
+	])
+		await assert.rejects(
+			gated.request('POST', '/users/@me/channels', {
+				recipient_id: recipient,
+			}),
+			/discord_ask_ojousama/u,
+			recipient,
+		);
+	assert.equal(fake.sent.length, 0);
+	// 合法、对得上的照送（前提）。
+	const ok = fakeRest(routes4);
+	await guardOjousamaRest(ok).request(
+		'POST',
+		`/channels/${DM_FRIEND}/messages`,
+		{ content: '嗨' },
+	);
+	await guardOjousamaRest(ok).request('POST', '/users/@me/channels', {
+		recipient_id: FRIEND,
+	});
+	assert.equal(ok.sent.length, 2);
 });

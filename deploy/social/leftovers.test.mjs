@@ -219,19 +219,23 @@ test('#86 第 4 条：工具送到频道的讯息，把 Discord 回的内容交�
 	const rest = trackSocialSends(
 		{
 			// 第 4 轮审查：关卡会先查频道（是不是跟大小姐的私讯），假 Discord 回一个服务器里的文字频道。
-			request: async (method, _path, body) =>
+			request: async (method, path, body) =>
 				method === 'GET'
-					? { id: '77', type: 0, guild_id: '1' }
+					? {
+							id: String(path).split('/')[2],
+							type: 0,
+							guild_id: '1000000000000000004',
+						}
 					: { id: '555', content: body?.content ?? '' },
 		},
 		(...args) => seen.push(args),
 	);
-	await rest.request('POST', '/channels/77/messages', {
+	await rest.request('POST', '/channels/1000000000000000077/messages', {
 		content: '算好了，檔案在這',
 		message_reference: { message_id: '4200000000000000042' },
 	});
 	assert.deepEqual(seen, [
-		['77', '4200000000000000042', '555', '算好了，檔案在這'],
+		['1000000000000000077', '4200000000000000042', '555', '算好了，檔案在這'],
 	]);
 });
 
@@ -242,10 +246,16 @@ test('#86 第 4 条：最后那段跟工具送过的一样才略过；有新内�
 		repeatsToolText('算好了：總共 1,234 元，檔案在這 拿去', sent),
 		true,
 	);
+	// 第 6 轮：全形标点与中文旁的空白也算数（只统一全形英数字与连续空白）。
 	assert.equal(
 		repeatsToolText('算好了:總共 1,234 元,檔案在這拿去', sent),
+		false,
+		'全形标点、中文旁的空白算数',
+	);
+	assert.equal(
+		repeatsToolText('算好了：總共  １,２３４ 元，檔案在這   拿去', sent),
 		true,
-		'只差空白与全形半形',
+		'只差连续空白与全形数字',
 	);
 	// 第 2 轮审查：只是送过的一部分不算（只有全文等价才略过）。
 	assert.equal(repeatsToolText('總共 1,234 元', sent), false, '是送过的一部分');
@@ -294,7 +304,7 @@ test('#86 第 4 条（第 2 轮审查）：只有确定全文等价才算重复�
 		'小数点不能忽略',
 	);
 	assert.equal(
-		repeatsToolText('算好了，總共１,２３４元', ['算好了，總共 1,234 元']),
+		repeatsToolText('算好了，總共 １,２３４ 元', ['算好了，總共 1,234 元']),
 		true,
 		'只差空白与全形半形',
 	);
@@ -382,17 +392,25 @@ test('#86 第 4 条（第 3 轮审查）：句子中间的标点、提及、英�
 	);
 	// 主人的决定（2026-11-29）：句尾标点与表情也算数。
 	assert.equal(repeatsToolText('好喔！🐳', ['好喔']), false);
-	assert.equal(repeatsToolText('好喔！', ['好喔!']), true, '全形半形');
+	// 第 6 轮（主人的决定）：全形半形的标点、中文旁的空白也算数。
+	assert.equal(repeatsToolText('好喔！', ['好喔!']), false, '全形半形的标点');
 	assert.equal(
 		repeatsToolText('改到下午 3 點', ['改到下午3點']),
-		true,
+		false,
 		'中文旁的空白',
 	);
 	assert.equal(
 		repeatsToolText('叫 <@1000000000000000002> 來', [
 			'叫<@1000000000000000002>來',
 		]),
+		false,
+	);
+	assert.equal(
+		repeatsToolText('叫  <@1000000000000000002>   來', [
+			'叫 <@1000000000000000002> 來',
+		]),
 		true,
+		'连续空白收成一个',
 	);
 });
 
@@ -401,10 +419,11 @@ test('#86 第 4 条（第 4 轮审查）：句尾的问号算数（问句跟直�
 	const { repeatsToolText } = await import('./turn-guard.mjs');
 	assert.equal(repeatsToolText('要不要去？', ['要不要去']), false);
 	assert.equal(repeatsToolText('明天下雨?', ['明天下雨。']), false);
+	// 第 6 轮：全形半形的问号也算不一样（只统一全形英数字）。
 	assert.equal(
 		repeatsToolText('真的嗎？', ['真的嗎?']),
-		true,
-		'全形半形的问号一样',
+		false,
+		'全形半形的问号',
 	);
 	// 主人的决定（2026-11-29）：惊叹号也算数。
 	assert.equal(repeatsToolText('好喔！', ['好喔']), false);
@@ -429,10 +448,11 @@ test('#86 第 4 条（主人的决定）：只有跟工具送过的一字不差�
 		],
 	])
 		assert.equal(repeatsToolText(text, tool), false, text);
-	// 完全相同（只差空白、全形半形）：略过。
+	// 完全相同（只差连续空白、全形英数字）：略过。
 	const tool = ['已經傳了，有 25 個質數'];
 	assert.equal(repeatsToolText('已經傳了，有 25 個質數', tool), true);
-	assert.equal(repeatsToolText('已經傳了,有25個質數', tool), true);
+	// 第 6 轮：全形半形的标点、中文旁的空白算数。
+	assert.equal(repeatsToolText('已經傳了,有25個質數', tool), false);
 	assert.equal(repeatsToolText(' 已經傳了，有　２５　個質數 ', tool), true);
 	// 字不一样就照送（标点、表情、大小写、千分位也算数）。
 	assert.equal(repeatsToolText('已經傳了，有 25 個質數！', tool), false);
@@ -440,4 +460,26 @@ test('#86 第 4 条（主人的决定）：只有跟工具送过的一字不差�
 	assert.equal(repeatsToolText('OK', ['ok']), false);
 	assert.equal(repeatsToolText('總共 1234 元', ['總共 1,234 元']), false);
 	assert.equal(repeatsToolText('已經傳了', tool), false);
+});
+
+// 主人的决定（2026-11-29，第 6 轮）：重复判断只统一空白与全形半形的英数字，不用 NFKC。
+// NFKC 会把上标、圈圈数字、全形标点、半形片假名、连字都统一掉（「x²」跟「x2」、「①」跟「1」被当成一样吞掉）。
+// 现在只把全形英数字转成半形、连续的空白收成一个，其他字元照原样比对。
+test('#86 第 4 条（第 6 轮）：重复判断只统一空白与全形半形的英数字，上标、圈圈数字、全形标点都照原样比', async () => {
+	const { repeatsToolText } = await import('./turn-guard.mjs');
+	for (const [text, tool] of [
+		['答案是 x²', ['答案是 x2']],
+		['選 ①', ['選 1']],
+		['真的嗎？', ['真的嗎?']],
+		['算好了：總共 3 元', ['算好了:總共 3 元']],
+		['ｶﾞ', ['ガ']],
+		['ﬁle', ['file']],
+		['改到下午 3 點', ['改到下午3點']],
+		['好\u200d喔', ['好喔']],
+	])
+		assert.equal(repeatsToolText(text, tool), false, text);
+	// 全形英数字与连续空白照旧统一。
+	assert.equal(repeatsToolText('總共 ＡＢ１２ 元', ['總共 AB12 元']), true);
+	assert.equal(repeatsToolText(' 總共　 3  元 ', ['總共 3 元']), true);
+	assert.equal(repeatsToolText('   ', ['總共 3 元']), true, '没有字');
 });
