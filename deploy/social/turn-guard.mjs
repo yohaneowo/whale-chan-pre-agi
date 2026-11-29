@@ -728,3 +728,49 @@ export function foldSocialReply(events, promptSeq) {
 	}
 	return { text, reasonKind, errorMessage };
 }
+
+// ---- 送答前核对的 Discord 查询（#86 第 3 条） ----
+// 实测（2026-11-29，VM、唯读）：闸道的一次核对（gateway-scopes current()）要 7 个 GET——频道两次、身分组两次、
+// 成员两次、讯息一次，分两段；平常约 0.75 秒，偶尔单一个就要 1 秒多。成员与讯息的限流一秒只有 5 次，
+// 而带着期限的请求（DiscordRest 的 onceOnly）遇到 429 不重试，直接丢错，整次核对就算没过（隔 1.5 秒重来才过）。
+// request(path, signal) 包成：同一次核对里同样的 path 只问一次；遇到 429、而且照 Discord 说的秒数等得及
+// （不超过 budgetMs），就等一下再问一次。其他错误照旧丢出去。
+export function retryAfterMs(error) {
+	const text = String(error?.message ?? error ?? '');
+	if (!/\b429\b/u.test(text)) return undefined;
+	const seconds = Number(/"retry_after"\s*:\s*([\d.]+)/u.exec(text)?.[1] ?? 1);
+	return Math.ceil((Number.isFinite(seconds) ? seconds : 1) * 1000) + 50;
+}
+
+export function coalescedRequest(
+	request,
+	{ signal, pause = (ms) => delay(ms), budgetMs = 5_000, now = Date.now } = {},
+) {
+	const started = now();
+	const asked = new Map();
+	const once = async (path) => {
+		for (let attempt = 0; ; attempt++) {
+			try {
+				return await request(path, signal);
+			} catch (error) {
+				const wait = retryAfterMs(error);
+				if (
+					attempt >= 1 ||
+					wait === undefined ||
+					signal?.aborted ||
+					now() - started + wait > budgetMs - 300
+				)
+					throw error;
+				await pause(wait);
+			}
+		}
+	};
+	return (path) => {
+		if (!asked.has(path)) {
+			const pending = once(path);
+			pending.catch(() => {});
+			asked.set(path, pending);
+		}
+		return asked.get(path);
+	};
+}

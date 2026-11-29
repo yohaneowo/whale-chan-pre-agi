@@ -5,6 +5,8 @@
 //
 // 日记本上锁第 1 轮审查：来源档与做好的格子图都照会话的可见范围放（群聊在群聊工作区、主人私讯在私讯工作区），
 // 来源档只开一次、照开好的档复制到 dsh 自己的暂存资料夹再给 ffmpeg（检查完到读之间档名被换掉也读不到别的档）。
+// #86 第 9 条：主人私讯也只收自己工作区的档（以前是整个 /srv/dsh）；做好的东西照开好的资料夹写，
+// 写的时候资料夹被换成捷径（指到别的范围）也写不过去。
 import { Buffer } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -12,20 +14,22 @@ import {
 	closeSync,
 	constants,
 	fstatSync,
+	mkdirSync,
 	openSync,
 	readSync,
 	readlinkSync,
 	realpathSync,
 } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { promisify } from 'node:util';
 
 // 会话的可见范围 → 附件与动图来源可以用哪些目录、做好的东西放哪里。只看宿主记下的会话工作目录。
-//   主人私讯（工作目录在 /srv/dsh/owner）：整个 /srv/dsh（主人本来就看得到全部）。
+//   主人私讯（工作目录在 /srv/dsh/owner）：只有私讯自己的工作区（#86 第 9 条：以前是整个 /srv/dsh）。
 //   群聊、心跳会话与认不得的：群聊工作区（/srv/dsh/discord）与心跳借用的 /srv/dsh/heartbeat。
+// home 是这个范围放东西的工作区（.discord-uploads 在它底下）。
 export function workspaceRoots(runtime, agent) {
 	const base = dirname(runtime.groupRoot);
 	const owner = join(base, 'owner');
@@ -43,13 +47,81 @@ export function workspaceRoots(runtime, agent) {
 	)
 		return {
 			kind: 'owner',
-			roots: [base],
+			roots: [owner],
+			home: owner,
 			uploads: join(owner, '.discord-uploads'),
 		};
 	return {
 		kind: 'group',
 		roots: [runtime.groupRoot, join(base, 'heartbeat')],
+		home: runtime.groupRoot,
 		uploads: join(runtime.groupRoot, '.discord-uploads'),
+	};
+}
+
+// 放东西的资料夹（#86 第 9 条）：从工作区本身（它的上层是 root 的，换不掉）开始一层一层开，每一层都 O_NOFOLLOW、
+// 不存在就建；之后的档照开好的资料夹写（Linux 经由 /proc/self/fd/<资料夹>）。核对完到写之间资料夹被换成捷径，
+// 也只会开不了、写不到别的地方。回传 { path（给人看、之后再用的路径）, write(name, data), close() }。
+// 别的系统（只有测试用）没有 /proc/self/fd：照路径建、核对真的在工作区里。
+export function placeIn(home, parts) {
+	const shown = join(home, ...parts);
+	if (process.platform !== 'linux') {
+		mkdirSync(shown, { recursive: true });
+		const real = realpathSync(shown);
+		if (
+			!real.startsWith(realpathSync(home) + sep) &&
+			real !== realpathSync(home)
+		)
+			throw new Error('放東西的資料夾不在工作目錄裡。');
+		return {
+			path: shown,
+			write: (name, data) =>
+				writeFile(join(shown, name), data, { flag: 'wx', mode: 0o666 }),
+			close() {},
+		};
+	}
+	const DIR =
+		constants.O_RDONLY |
+		(constants.O_DIRECTORY ?? 0) |
+		(constants.O_NOFOLLOW ?? 0);
+	let fd = openSync(realpathSync(home), DIR);
+	try {
+		for (const name of parts) {
+			const at = `/proc/self/fd/${fd}/${name}`;
+			try {
+				mkdirSync(at, { mode: 0o777 });
+			} catch (error) {
+				if (error?.code !== 'EEXIST') throw error;
+			}
+			let next;
+			try {
+				next = openSync(at, DIR);
+			} catch {
+				throw new Error('放東西的資料夾不在工作目錄裡（被換成捷徑了）。');
+			}
+			closeSync(fd);
+			fd = next;
+		}
+	} catch (error) {
+		closeSync(fd);
+		throw error;
+	}
+	const dir = fd;
+	return {
+		path: shown,
+		// 新建（不盖过别的档、不跟随捷径）；照 0666 建，工作区的预设 ACL 才会让这个会话的工具帐号读得到。
+		write: (name, data) =>
+			writeFile(`/proc/self/fd/${dir}/${basename(name)}`, data, {
+				flag: 'wx',
+				mode: 0o666,
+			}),
+		close: () => {
+			try {
+				closeSync(dir);
+			} catch {
+				/* 已经关了。 */
+			}
+		},
 	};
 }
 
@@ -231,15 +303,10 @@ export function gifToolkit(
 	runtime,
 	{ agent: currentAgent = () => undefined } = {},
 ) {
-	// 这个会话放东西的地方；资料夹建好以后核对真的在工作区里（中间被换成捷径就不放）。
+	// 这个会话放东西的地方（照开好的资料夹写，见 placeIn）。用完要 close()。
 	async function uploadsFor(agent) {
 		const place = workspaceRoots(runtime, agent);
-		const out = join(place.uploads, 'gif-frames');
-		await mkdir(out, { recursive: true });
-		const real = realpathSync(out);
-		if (!place.roots.some((root) => real.startsWith(realpathSync(root) + sep)))
-			throw new Error('放格子圖的資料夾不在工作目錄裡。');
-		return { place, out };
+		return placeIn(place.home, ['.discord-uploads', 'gif-frames']);
 	}
 	// dsh 自己的暂存资料夹（别的帐号进不来）；用完整个删掉。
 	const scratch = () => mkdtemp(join(tmpdir(), 'whale-gif-'));
@@ -284,9 +351,14 @@ export function gifToolkit(
 			const copy = join(temp, `source${extension}`);
 			await writeFile(copy, file.data, { flag: 'wx', mode: 0o600 });
 			// 静态图要再附出去，所以工作目录里也放一份（新建、不盖过别的档）；用完删掉。
-			const { out } = await uploadsFor(agent);
-			const path = join(out, `${randomUUID().slice(0, 8)}${extension}`);
-			await writeFile(path, file.data, { flag: 'wx', mode: 0o666 });
+			const dir = await uploadsFor(agent);
+			const name = `${randomUUID().slice(0, 8)}${extension}`;
+			const path = join(dir.path, name);
+			try {
+				await dir.write(name, file.data);
+			} finally {
+				dir.close();
+			}
 			cleanup.push(() => rm(path, { force: true }));
 			return {
 				path,
@@ -303,8 +375,11 @@ export function gifToolkit(
 
 	// 平均抽 6 格拼成 3×2 的格子图：ffmpeg 读暂存复本、写进暂存资料夹，再新建一份到这个会话的工作目录。
 	async function frameSheet(input, signal, agent) {
-		const { out } = await uploadsFor(agent);
-		const temp = await scratch();
+		const dir = await uploadsFor(agent);
+		const temp = await scratch().catch((error) => {
+			dir.close();
+			throw error;
+		});
 		try {
 			const probe = await run(
 				'ffprobe',
@@ -341,11 +416,11 @@ export function gifToolkit(
 				],
 				{ signal, timeout: 30_000 },
 			);
-			// 新建（不盖过别的档、不跟随捷径）；照 0666 建，工作区的预设 ACL 才会让这个会话的工具帐号读得到。
-			const sheet = join(out, `${randomUUID().slice(0, 8)}.jpg`);
-			await writeFile(sheet, await readFile(made), { flag: 'wx', mode: 0o666 });
-			return { sheet, seconds };
+			const name = `${randomUUID().slice(0, 8)}.jpg`;
+			await dir.write(name, await readFile(made));
+			return { sheet: join(dir.path, name), seconds };
 		} finally {
+			dir.close();
 			await rm(temp, { recursive: true, force: true });
 		}
 	}

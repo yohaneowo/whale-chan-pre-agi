@@ -246,6 +246,10 @@ export class ChannelVisibility {
 		this.removed = new Set();
 		// 知道的服务器（别的服务器的公开频道也要能判断）。
 		this.known = new Set();
+		// 查询绑版本（#86 第 6 条）：任何会让讨论串结果过时的变动（作废、频道与讨论串事件、重新查证）都加一；
+		// 讨论串的查询发出去时记下版本，回来时版本变了就不用。同一个讨论串有新的查询，旧的也不用。
+		this.version = 0;
+		this.asking = new Map();
 	}
 
 	fresh(guildId) {
@@ -339,6 +343,7 @@ export class ChannelVisibility {
 	invalidate(guildId, { reload = true } = {}) {
 		const id = String(guildId ?? '');
 		if (!/^\d{5,25}$/u.test(id)) return;
+		this.version += 1;
 		this.guilds.delete(id);
 		this.epochs.set(id, (this.epochs.get(id) ?? 0) + 1);
 		if (reload) void this.warm(id);
@@ -355,6 +360,7 @@ export class ChannelVisibility {
 	// 重连以后：断线期间可能漏掉 THREAD_DELETE。查证过的讨论串（guildId 不给就是全部服务器的）改成没查证，
 	// 在背景重新问 Discord；问到还在才又算公开。
 	recheckThreads(guildId) {
+		this.version += 1;
 		for (const [id, row] of this.channels)
 			if (row.thread && (!guildId || row.guildId === String(guildId))) {
 				row.verified = false;
@@ -376,6 +382,7 @@ export class ChannelVisibility {
 		if (!data) return false;
 		if (/^(?:CHANNEL|THREAD)_(?:CREATE|UPDATE|DELETE)$/u.test(event.t)) {
 			const id = String(data.id ?? '');
+			this.version += 1;
 			if (event.t.startsWith('THREAD_') || this.channels.get(id)?.thread)
 				this.channels.delete(id);
 			if (event.t.endsWith('_DELETE')) {
@@ -483,6 +490,15 @@ export class ChannelVisibility {
 			return;
 		}
 		const generation = this.generation;
+		// 这次查询的版本（要在第一个 await 之前记下）：回来时有任何变动或有更新的查询，结果就不用。
+		const version = this.version;
+		const token = Symbol(id);
+		this.asking.set(id, token);
+		const stale = () =>
+			this.removed.has(id) ||
+			this.generation !== generation ||
+			this.version !== version ||
+			this.asking.get(id) !== token;
 		try {
 			let channel;
 			try {
@@ -498,18 +514,14 @@ export class ChannelVisibility {
 			if (channel?.id !== id || !channel.guild_id) return;
 			const guildId = String(channel.guild_id);
 			const epoch = this.epochs.get(guildId) ?? 0;
+			if (stale()) return;
 			await this.warm(guildId);
 			const thread =
 				PUBLIC_THREADS.has(channel.type) || channel.type === PRIVATE_THREAD;
 			if (!thread) return;
 			// 晚到的回应：讨论串已经删了、这段时间服务器有变动（作废过）、闸道重连过，都不用。
 			// （warm 自己会把作废前的结果丢掉重载；这里比的是讨论串这次请求发出去以后有没有变动。）
-			if (
-				this.removed.has(id) ||
-				this.generation !== generation ||
-				(this.epochs.get(guildId) ?? 0) !== epoch
-			)
-				return;
+			if (stale() || (this.epochs.get(guildId) ?? 0) !== epoch) return;
 			this.channels.set(id, {
 				guildId,
 				name: channel.name,
@@ -521,6 +533,8 @@ export class ChannelVisibility {
 			});
 		} catch {
 			/* 问不到就当成不公开（重连后还没查证的讨论串维持没查证）。 */
+		} finally {
+			if (this.asking.get(id) === token) this.asking.delete(id);
 		}
 	}
 }

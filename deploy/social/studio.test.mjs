@@ -4,6 +4,7 @@
 // 工具送讯照「是哪则讯息送出的」记帐、「正在输入」熄灯后不重送。
 // 第 3 轮审查：每一段等待都有期限、请求被删时安静停掉且不贴成一般群讯、工具送讯照发送来源归帐。
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import test from 'node:test';
 
 // 守门员当成「是在请她画」（不测判断本身的测试用）。
@@ -1748,4 +1749,167 @@ test('画室补的那句送出时才发现请求已被删：记成撤回（delet
 	assert.equal(ended.at(-1).text, undefined);
 	assert.equal(studio.recent.at(-1).outcome, 'deleted');
 	assert.equal(studio.request(job(1)).status, 'deleted');
+});
+
+// ---- #86 第 1、5 条：预览不洗版、接近期限先交目前最好的版本 ----
+
+test('#86 第 1 条：预览平常只给画室自己看；画很久才在中途贴一张进度，而且只贴一次', async () => {
+	const { progressPost, PROGRESS_AFTER_MS } = await import('./studio.mjs');
+	const turn = {};
+	const at = 1_000_000;
+	assert.equal(progressPost(turn, at), false, '刚开始画：不贴');
+	assert.equal(progressPost(turn, at + 60_000), false, '一分钟：不贴');
+	assert.equal(
+		progressPost(turn, at + PROGRESS_AFTER_MS + 1),
+		true,
+		'画很久了：贴一张进度',
+	);
+	assert.equal(
+		progressPost(turn, at + PROGRESS_AFTER_MS + 30_000),
+		false,
+		'已经贴过一张：之后的预览都不贴',
+	);
+	assert.ok(PROGRESS_AFTER_MS >= 180_000, '一般三分钟内画完的图不贴进度');
+});
+
+test('#86 第 5 条：期限到了还没交付，但画室有画到一半的版本：把目前最好的版本交出去（不是只说「畫太久了」）', async () => {
+	const { Studio, STUDIO_TEXT } = await import('./studio.mjs');
+	const notes = [];
+	const timers = manualTimers();
+	const png = Buffer.from('PNG-latest');
+	let released;
+	const studio = new Studio({
+		run: () =>
+			new Promise((resolve) => {
+				released = resolve;
+			}),
+		notify: async (item, text, _signal, image) =>
+			notes.push([item.messageId, text, image?.data?.toString()]),
+		latest: (item) =>
+			item.messageId === ids(101)
+				? { job: 'work-' + 'a'.repeat(24), revision: 'rev-1', data: png }
+				: undefined,
+		timer: timers.timer,
+		deadlineMs: 600_000,
+		graceMs: 30_000,
+		log: () => {},
+	});
+	studio.request(job(1));
+	await flush(30);
+	timers.fire(600_000);
+	await flush();
+	released({ delivered: 'none', status: 'cancelled' });
+	await flush(30);
+	await studio.idle;
+	assert.deepEqual(notes, [[ids(101), STUDIO_TEXT.partial, 'PNG-latest']]);
+	assert.equal(studio.recent.at(-1).outcome, 'timeout-partial');
+	// 没有任何版本（一笔都没画）：照旧说画太久了，不附图。
+	studio.request(job(2));
+	await flush(30);
+	timers.fire(600_000);
+	await flush();
+	released({ delivered: 'none', status: 'cancelled' });
+	await flush(30);
+	await studio.idle;
+	assert.deepEqual(notes.at(-1), [ids(102), STUDIO_TEXT.timeout, undefined]);
+});
+
+test('#86 第 5 条：画了一段时间以后，Krita 的工具结果附上「画室时间」提示，叫她别重开画布、尽快交', async () => {
+	const { Studio } = await import('./studio.mjs');
+	let now = 0;
+	const studio = new Studio({
+		run: () => new Promise(() => {}),
+		notify: async () => {},
+		now: () => now,
+		timer: manualTimers().timer,
+		deadlineMs: 600_000,
+		log: () => {},
+	});
+	studio.request(job(1));
+	await flush(30);
+	assert.equal(studio.budgetNote(ids(101)), '', '刚开始：不打扰');
+	now = 200_000;
+	assert.match(
+		studio.budgetNote(ids(101)),
+		/畫室時間.*200 秒.*不要再開新畫布/s,
+	);
+	now = 500_000;
+	assert.match(studio.budgetNote(ids(101)), /現在就 deliver/);
+	assert.equal(studio.budgetNote(ids(999)), '', '不是画室正在画的那张：不加');
+});
+
+test('#86 第 5 条：画室的说明要她分图层、画错用图层修，不要开新画布重画', async () => {
+	const { studioPrompt } = await import('./studio.mjs');
+	const text = studioPrompt({ ...job(1), attachmentIds: [] });
+	assert.match(text, /圖層/);
+	assert.match(text, /不要開新畫布/);
+	assert.match(text, /畫室時間/);
+});
+
+test('#86 第 5 条：connectStudio 交「目前最好的版本」时附上图（回覆原本那则）', async () => {
+	const { connectStudio } = await import('./studio.mjs');
+	const calls = [];
+	const rest = {
+		request: async (method, path, body, form) => {
+			calls.push({ method, path, body, form });
+			return { id: ids(900), content: 'x' };
+		},
+	};
+	const runtime = { studios: new Map(), prepare: () => {} };
+	const studio = connectStudio({
+		runtime,
+		bridges: { group: {}, owner: {} },
+		rest,
+		deliveries: () => ({}),
+		latest: () => undefined,
+	});
+	await studio.notify(
+		{ ...job(1), guildId: ids(2) },
+		'這張先畫到這裡',
+		undefined,
+		{ job: 'work-' + 'b'.repeat(24), data: Buffer.from('PNG') },
+	);
+	assert.equal(calls.length, 1);
+	const payload = JSON.parse(String(calls[0].form.get('payload_json')));
+	assert.equal(payload.message_reference.message_id, ids(101));
+	assert.equal(payload.message_reference.fail_if_not_exists, true);
+	assert.ok(calls[0].form.get('files[0]'), '附上图');
+});
+
+// #86 第 2 条：聊天回放只放「对方说的话＋她实际送出的字」，看不到她叫过 draw_request。2026-11-28 正式环境两次乱叫
+// （画图中问「你畫畫的時候還能跟我聊天嗎？」、画完说「好可愛！…吃了拉麵」）她的思考都是：「我说了『我去畫』
+// 却没看到工具呼叫，画室不会知道，补交一次」。所以每一轮的说明要写清楚这个频道画室现在的状态。
+test('#86 第 2 条：聊天会话的说明写出这个频道画室的状态（正在画、排队、画好了：谁、几点请的、画什么），并说看不到工具纪录是正常的', async () => {
+	const { Studio, studioRecentNote } = await import('./studio.mjs');
+	let now = Date.parse('2026-11-28T15:08:30Z');
+	let finish;
+	const studio = new Studio({
+		run: () =>
+			new Promise((resolve) => {
+				finish = resolve;
+			}),
+		notify: async () => ({ id: ids(900) }),
+		timer: manualTimers().timer,
+		now: () => now,
+		log: () => {},
+	});
+	studio.request(
+		job(1, { authorName: '0w0', brief: '畫一隻在海裡游泳的小鯨魚，藍色漸層' }),
+	);
+	studio.request(job(2, { authorName: '小明', brief: '畫一隻企鵝' }));
+	await flush(30);
+	const during = studioRecentNote(studio, ids(1));
+	assert.match(during, /23:08/);
+	assert.match(during, /0w0/);
+	assert.match(during, /在海裡游泳的小鯨魚/);
+	assert.match(during, /正在畫/);
+	assert.match(during, /小明.*排隊/s);
+	assert.match(during, /看不到.*draw_request.*正常/s);
+	assert.match(during, /不用再交/);
+	now += 3 * 60_000;
+	finish({ delivered: 'final', status: 'settled', rounds: 1 });
+	await flush(30);
+	const after = studioRecentNote(studio, ids(1));
+	assert.match(after, /23:08.*0w0.*畫好了/s);
+	assert.equal(studioRecentNote(studio, ids(9)), '', '别的频道不附');
 });

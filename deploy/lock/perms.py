@@ -10,15 +10,18 @@ dsh 的家目录（记忆、私讯、人物卡、日记、原文帐本、会话�
 第 1 轮审查 High 4：她的 bash 写得到工作区，随时可能把档或资料夹换成捷径（symlink）。所以这里一律不跟随捷径：
 从 / 开始一层一层开（每一层 O_NOFOLLOW），或照已经开好的资料夹往下走（os.fwalk），改权限都对「开好的那个档」做
 （fchmod、fchown、fsetxattr）；中间有捷径、或类型跟记录的不一样，就跳过那一笔。还原只碰备份里记录过的路径本身，
-加上备份之后才在工作区里出现的档（也一样不跟随捷径）。
+加上备份之后才在工作区里出现、而且是工具帐号自己建的档（也一样不跟随捷径）。
+#86 第 9 条：备份里没有的路径，以前一律改回 dsh 的 0600／0700（连 dsh 自己后来建的、别的帐号的、多个名字的档都改）；
+现在只改工具帐号建的、只有一个名字的档与资料夹，其他一律不碰。
 
 用法：
   python3 perms.py backup  <备份.json> [--single /srv/dsh] <目录…>
                                                      记下每个档的拥有者、权限与 ACL（--single 只记那一个、不往下走）
   python3 perms.py apply   --host-user dsh --class dsh-tools=/srv/dsh/discord:/srv/dsh/heartbeat
                            --class dsh-tools-owner=/srv/dsh/owner --traverse /srv/dsh
-  python3 perms.py restore <备份.json> --host-user dsh [<工作目录…>]
-                                                     照备份还原；备份之后才出现的档改回 dsh 的、只有拥有者能读写
+  python3 perms.py restore <备份.json> --host-user dsh [--tools-user dsh-tools …] [<工作目录…>]
+                                                     照备份还原；备份之后才出现、工具帐号建的档改回 dsh 的、只有拥有者能读写
+                                                     （--tools-user 不给就用 dsh-tools 与 dsh-tools-owner，找不到的略过）
   python3 perms.py show <路径…>                       印出 ACL（给人核对）
 """
 
@@ -252,10 +255,26 @@ def restore_one(fd, row):
     os.fchmod(fd, row["mode"])
 
 
-def restore(src, host, roots):
+DEFAULT_TOOLS_USERS = ("dsh-tools", "dsh-tools-owner")
+
+
+def tools_uids_of(names):
+    out = set()
+    for name in names:
+        try:
+            out.add(pwd.getpwnam(name).pw_uid)
+        except KeyError:
+            pass
+    return out
+
+
+def restore(src, host, roots, tools_uids=None):
     with open(src, encoding="utf-8") as fh:
         data = json.load(fh)
     host_pw = pwd.getpwnam(host)
+    if tools_uids is None:
+        tools_uids = tools_uids_of(DEFAULT_TOOLS_USERS)
+    tools_uids = set(tools_uids)
     known = set()
     skipped = 0
     for row in data["rows"]:
@@ -272,14 +291,21 @@ def restore(src, host, roots):
         finally:
             os.close(fd)
     extra = 0
+    left = 0
     for path, kind, fd, _info in walk(roots or data["roots"]):
         if path in known or fd is None:
             continue
-        mode = stat.S_IMODE(os.fstat(fd).st_mode)
+        now = os.fstat(fd)
+        # 备份里没有的：只改工具帐号自己建的、只有一个名字的（多个名字的档可能是外面某个档的另一个名字）。
+        if now.st_uid not in tools_uids or (kind == "file" and now.st_nlink != 1):
+            left += 1
+            continue
+        mode = stat.S_IMODE(now.st_mode)
         restore_one(fd, {"type": kind, "uid": host_pw.pw_uid, "gid": host_pw.pw_gid, "access": None, "default": None,
                          "mode": 0o700 if kind == "dir" else 0o600 | (mode & 0o100)})
         extra += 1
-    print(f"还原 {len(known)} 笔（其中 {skipped} 笔不在了或换成捷径，没有碰）；备份之后新增的 {extra} 笔改回 {host} 的、只有拥有者能读写")
+    print(f"还原 {len(known)} 笔（其中 {skipped} 笔不在了或换成捷径，没有碰）；备份之后工具帐号新增的 {extra} 笔改回 {host} 的、"
+          f"只有拥有者能读写；备份里没有、也不是工具帐号建的 {left} 笔没有碰")
 
 
 def show(paths):
@@ -333,7 +359,10 @@ def main(argv):
         apply(host, classes, traverse)
     elif cmd == "restore":
         host = option(args, "--host-user", "dsh")
-        restore(args[0], host, args[1:])
+        users = []
+        while "--tools-user" in args:
+            users.append(option(args, "--tools-user"))
+        restore(args[0], host, args[1:], tools_uids_of(users) if users else None)
     elif cmd == "show":
         show(args)
     else:

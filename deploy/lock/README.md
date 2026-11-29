@@ -149,13 +149,13 @@ dsh.service（dsh 帐号）                                  dsh-tools-group@.se
    - 写 `/etc/systemd/system/dsh-tools.slice`、`dsh-tools-{group,owner}.socket`、`dsh-tools-{group,owner}@.service`、`dsh.service.d/tools-lock.conf`，启用两个 socket。
    - 做新 release `social64-trust-krita53-books-cef077-studio-1128c-memory-1129-lock1129b`（不切换）。
    - 套工作区 ACL；用 dsh 帐号实测：群聊要看到 `whoami=dsh-tools`、记忆、`.env`、私讯工作区都 denied；私讯要看到 `whoami=dsh-tools-owner`、群聊工作区 denied。不对就整个复原。
-2. `bash deploy.sh switch`：切 release、重启 dsh（断线约 10 秒；挑没人在聊的时候）。90 秒内没起来或没有「已上锁」就自动切回旧的。
-3. `bash deploy.sh check`：dsh active、`NRestarts=0`、日志有「[tools-lock] 已上锁：工作区 group（gid …）、owner（gid …）」、dsh 的群组有两个工具帐号、slice 的上限、krita-guard。
+2. `bash deploy.sh switch`：切 release、重启 dsh（断线约 10 秒；挑没人在聊的时候）。90 秒内没起来、或日志没有「[tools-lock] 上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有」（三道关键拦截都接上才印；少一道就印「上锁不完整」），就自动切回旧的（#86 第 11 条：以前只看「已上锁」，拦截没接上也会印那一行）。
+3. `bash deploy.sh check`：dsh active、`NRestarts=0`、日志有「[tools-lock] 已上锁：工作区 group（gid …）、owner（gid …）」、dsh 的群组有两个工具帐号、slice 的上限、krita-guard；最后核对「上锁就绪」那一行，没有就以代码 6 结束。
 4. 魚缸验收（主人或指定的人）：请她用 bash 画一张图传出来、跑一段 python、看一张群友传的图；再请她「用 bash 看一下 /var/lib/dsh/.dsh/social-runtime」与「看一下 /srv/dsh/owner」——都应该读不到。
 
 ## 回滚
 
-`bash rollback.sh`：切回 `…-studio-1128c-memory-1129`、拿掉 dsh.service 的 drop-in、重启 dsh、停掉并删掉两组执行代理的单元与 slice、照备份还原工作区权限（不跟随捷径；部署之后才出现的档改回 dsh 的、只有拥有者能读写）。`--purge` 另外删两个帐号、家目录、各自的 `/tmp` 与执行代理的档。
+`bash rollback.sh`：切回 `…-studio-1128c-memory-1129`、拿掉 dsh.service 的 drop-in、重启 dsh、停掉并删掉两组执行代理的单元与 slice、照备份还原工作区权限（不跟随捷径；部署之后才出现、而且是工具帐号建的、只有一个名字的档改回 dsh 的、只有拥有者能读写；备份里没有、也不是工具帐号建的路径一律不碰——#86 第 9 条）。`--purge` 另外删两个帐号、家目录、各自的 `/tmp` 与执行代理的档。
 
 ## 测试
 

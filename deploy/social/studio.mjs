@@ -12,7 +12,7 @@ import {
 	socialTurnState,
 } from './turn-guard.mjs';
 
-const { AbortController, AbortSignal } = globalThis;
+const { AbortController, AbortSignal, Blob, FormData } = globalThis;
 
 // 一张图最多画多久。VM 上 25 个作画回合：p50 184 秒、p90 481 秒、最长 497 秒；
 // 10 分钟涵盖全部，又不会让一张卡住的图占着画室太久。DISCORD_DRAW_DEADLINE_MS 可调。
@@ -26,6 +26,26 @@ const NOTIFY_TIMEOUT_MS = 30_000;
 const PREFACE_WAIT_MS = 120_000;
 // 排队的上限（不含正在画的那张）：再多就请对方晚点再叫。
 const MAX_WAITING = 3;
+// #86 第 1 条：画一张图时以前每次 preview 都贴进群（一张图 4 张预览加 1 张成品，像洗版）。
+// 现在预览只给画室自己看；画超过这么久还没交，才在中途贴一张进度（只贴一次）。一般三分钟内画完的图只贴成品。
+export const PROGRESS_AFTER_MS = 240_000;
+// #86 第 5 条：画了这么久以后，Krita 的工具结果附上「画室时间」提示（别重开画布、补完就交）；
+// 到期限的 3/4 就叫她马上交目前的版本。
+const BUDGET_SOFT_MS = 150_000;
+
+// 这次的预览要不要贴到群里（krita-tools 每次 preview 问一次；turn 是那则请求的交付纪录）。
+// 第一次问的时间当成开始画的时间；超过 PROGRESS_AFTER_MS 才贴，而且只贴一次。
+export function progressPost(
+	turn,
+	now = Date.now(),
+	after = PROGRESS_AFTER_MS,
+) {
+	if (!turn) return false;
+	turn.startedAt ??= now;
+	if (turn.progressPosted || now - turn.startedAt < after) return false;
+	turn.progressPosted = true;
+	return true;
+}
 
 export const STUDIO_TEXT = Object.freeze({
 	started: '好，我去畫',
@@ -65,6 +85,7 @@ export class Studio {
 		notifyTimeoutMs = NOTIFY_TIMEOUT_MS,
 		prefaceWaitMs = PREFACE_WAIT_MS,
 		maxWaiting = MAX_WAITING,
+		latest = () => undefined,
 	}) {
 		this.run = run;
 		this.notify = notify;
@@ -76,6 +97,9 @@ export class Studio {
 		this.notifyTimeoutMs = notifyTimeoutMs;
 		this.prefaceWaitMs = prefaceWaitMs;
 		this.maxWaiting = maxWaiting;
+		// 这则请求目前画到的版本（{ job, revision, data }，Krita 最后一次预览或交付的 PNG）：
+		// 期限到还没交付时，把它当成「目前最好的版本」交出去（#86 第 5 条）。
+		this.latest = latest;
 		// 已经被删掉的请求讯息（「频道:讯息」）：之后才交代的也不画。
 		this.deleted = new Set();
 		this.recent = [];
@@ -292,7 +316,27 @@ export class Studio {
 		}
 	}
 
-	async sendNote(job, text) {
+	// 画室正在画的这张画了多久：给 Krita 的工具结果附上的「画室时间」提示（#86 第 5 条）。
+	// 不是正在画的那张、或刚开始画：回空字串。
+	budgetNote(messageId) {
+		const job = this.running;
+		if (
+			!job ||
+			job.cancelled ||
+			job.messageId !== String(messageId) ||
+			!Number.isFinite(job.startedAt)
+		)
+			return '';
+		const spent = this.now() - job.startedAt;
+		if (spent < BUDGET_SOFT_MS) return '';
+		const secs = Math.round(spent / 1000);
+		const limit = Math.round(this.deadlineMs / 1000);
+		return spent >= this.deadlineMs * 0.75
+			? `〔畫室時間〕已經畫了 ${secs} 秒，快到 ${limit} 秒的上限了：現在就 deliver 目前的版本，不要再畫了。`
+			: `〔畫室時間〕這張已經畫了 ${secs} 秒（最多 ${limit} 秒）。不要再開新畫布、不要大改，把主要部分補完就 deliver 目前的版本。`;
+	}
+
+	async sendNote(job, text, image) {
 		const controller = new AbortController();
 		let cancel = () => {};
 		const late = new Promise((resolve) => {
@@ -304,7 +348,7 @@ export class Studio {
 		try {
 			return await Promise.race([
 				Promise.resolve()
-					.then(() => this.notify(job, text, controller.signal))
+					.then(() => this.notify(job, text, controller.signal, image))
 					.then(
 						(sent) => {
 							job.noteId = sent?.id;
@@ -326,6 +370,7 @@ export class Studio {
 	async draw(job) {
 		job.controller = new AbortController();
 		const started = this.now();
+		job.startedAt = started;
 		this.log(
 			`畫室 开始 #${job.messageId} waited=${Math.round((started - job.queuedAt) / 1000)}`,
 		);
@@ -371,12 +416,17 @@ export class Studio {
 		const delivered = result?.delivered ?? 'none';
 		let outcome;
 		let text;
+		let image;
 		if (job.cancelled) outcome = job.cancelled;
 		else if (delivered === 'final') outcome = 'delivered';
 		else if (result?.declined && !timedOut) {
 			// 画室判断不该画（例如真人恶搞）：照实说不画，不说「卡住了」。
 			outcome = 'declined';
 			text = STUDIO_TEXT.declined;
+		} else if ((image = this.bestSoFar(job))) {
+			// 期限到（或没画完就停了），但已经画出一个版本：先把目前最好的版本交出去（#86 第 5 条）。
+			outcome = timedOut ? 'timeout-partial' : 'partial';
+			text = STUDIO_TEXT.partial;
 		} else if (delivered === 'preview') {
 			outcome = timedOut ? 'timeout-partial' : 'partial';
 			text = STUDIO_TEXT.partial;
@@ -398,7 +448,7 @@ export class Studio {
 		});
 		let note = 'none';
 		if (text && pending.length) await this.settled(pending);
-		if (text) note = await this.sendNote(job, text);
+		if (text) note = await this.sendNote(job, text, image);
 		// 补的那句才发现请求已经被删（删除事件还没到或漏了）：跟收到删除事件一样，记成撤回的终态，
 		// 之后再交代同一则也不画。
 		if (note === 'revoked') {
@@ -414,6 +464,8 @@ export class Studio {
 			channelId: job.channelId,
 			messageId: job.messageId,
 			authorName: job.authorName,
+			queuedAt: job.queuedAt,
+			brief: job.brief,
 			outcome,
 			text,
 			at: this.now(),
@@ -427,6 +479,16 @@ export class Studio {
 			text: note === 'sent' ? (job.noteText ?? text) : undefined,
 			noteId: note === 'sent' ? job.noteId : undefined,
 		});
+	}
+
+	// 这则请求目前画到的版本（有 PNG 才算）；取不到就是 undefined。
+	bestSoFar(job) {
+		try {
+			const best = this.latest(job);
+			return best?.data?.length ? best : undefined;
+		} catch {
+			return undefined;
+		}
 	}
 
 	// 这个频道最近（预设 30 分钟内）画完或没画成的几张，给聊天会话的说明用。
@@ -446,6 +508,8 @@ export function studioPrompt(job) {
 		`（背景畫室：這裡不是聊天，群裡看不到你在這裡說的話。${job.authorName || '群友'} 在群裡請你畫圖，你已經答應了。）`,
 		'這裡只做一件事：用 krita_batch 把圖畫完並 deliver（deliver 會直接回覆對方那則請求）。',
 		'每一步只想下一筆要畫什麼，想好就馬上呼叫 krita_batch；不要先在心裡把整張圖的座標全部算完（想太久會被截斷，等於一筆都沒畫）。一次畫一兩個圖層或部件，preview 看一下再接著畫。',
+		'背景、身體、配件、臉這些部件各畫在自己的圖層；畫錯的地方用 layer_visibility 把那層藏起來、或在新圖層上補畫，不要拿大色塊硬蓋，也不要開新畫布從頭重畫（重畫要多花好幾分鐘）。preview 是給你自己看的，群裡看不到，不用每畫一筆就看。',
+		'大約三分鐘內畫完交出去；工具結果出現〔畫室時間〕的提示就照做。',
 		'不要回文字、不要寫進度、不要問問題；不確定的地方照常理決定。畫完 deliver 以後只回「畫好了」。',
 		'這裡如果出現〔换气〕的提示（要你落盘、寫進度、請人手動壓縮），那是給聊天用的，畫室不用照做，直接接著畫。',
 		'沒辦法畫（例如真人惡搞、不適合的內容）就不要畫，只回「不畫」。',
@@ -870,24 +934,51 @@ export function gateRefusal(verdict) {
 
 const ref = (messageId) => '#' + String(messageId).slice(-4);
 
-// 聊天会话每轮的说明里附上：这个频道最近画室画完或没画成的几张。没画成的已经由画室回过话了，
+// 聊天会话每轮的说明里附上：这个频道画室现在在画、在排队，与最近画完或没画成的几张。没画成的已经由画室回过话了，
 // 聊天这边不要自己补画（2026-11-28 画室失败后她把后面的 @ 都交给画室）。
+// #86 第 2 条：聊天回放只放「对方说的话＋她实际送出的字」，看不到她叫过 draw_request；她看到自己说了「我去畫」
+// 却找不到工具呼叫，就以为画室不知道、再交一次（2026-11-28 两次乱叫的思考都是这样）。所以每一张都写清楚
+// 是几点、谁请的、交代了什么，现在在画、排队还是画好了，并说看不到工具纪录是正常的。
+const when = (at) =>
+	Number.isFinite(at)
+		? new Intl.DateTimeFormat('zh-TW', {
+				timeZone: 'Asia/Taipei',
+				month: '2-digit',
+				day: '2-digit',
+				hour: '2-digit',
+				minute: '2-digit',
+				hourCycle: 'h23',
+			}).format(new Date(at))
+		: '';
+const whose = (row) => {
+	const brief = String(row.brief ?? '')
+		.replace(/\s+/gu, ' ')
+		.trim();
+	return `${when(row.queuedAt ?? row.at)} ${plainName(row.authorName)} 請你畫的那張（${ref(row.messageId)}${brief ? `，你交代的是「${brief.length > 30 ? brief.slice(0, 30) + '…' : brief}」` : ''}）`;
+};
 export function studioRecentNote(studio, channelId) {
 	const rows = studio?.recentFor?.(channelId) ?? [];
-	if (!rows.length) return '';
-	const lines = rows
-		.slice(-3)
-		.map((row) =>
-			row.outcome === 'delivered'
-				? `${ref(row.messageId)} 那張畫好了，已經回覆給對方。`
-				: row.text
-					? `${ref(row.messageId)} 那張沒畫成，畫室已經回覆對方「${row.text}」。`
-					: `${ref(row.messageId)} 那張停掉了（${row.outcome}）。`,
-		);
+	const live = studio?.status?.(channelId) ?? { waiting: [] };
+	const running = live.running && !live.running.cancelled ? [live.running] : [];
+	const waiting = (live.waiting ?? []).filter((job) => !job.cancelled);
+	if (!rows.length && !running.length && !waiting.length) return '';
+	const lines = [
+		...running.map((job) => `${whose(job)}：正在畫，畫好會自動回覆對方。`),
+		...waiting.map((job) => `${whose(job)}：排隊中，輪到就畫。`),
+		...rows
+			.slice(-3)
+			.map((row) =>
+				row.outcome === 'delivered'
+					? `${whose(row)}：畫好了，已經回覆給對方。`
+					: row.text
+						? `${whose(row)}：沒畫成，畫室已經回覆對方「${row.text}」。`
+						: `${whose(row)}：停掉了（${row.outcome}）。`,
+			),
+	];
 	return (
-		'\n畫室最近的結果（都已經處理完、回報過了）：' +
+		'\n這個頻道畫室的狀態（這些都已經交給畫室、或已經處理完回報過了；你在對話紀錄裡看不到自己叫過 draw_request 是正常的）：' +
 		lines.join(' ') +
-		'除非對方在新的訊息裡又明確要你畫，不要自己再交給畫室。'
+		'之前說過「我去畫」的都已經交出去了，不用再交；除非對方在這則新訊息裡又明確要你畫一張新的，不要自己再交給畫室。'
 	);
 }
 
@@ -1065,13 +1156,15 @@ async function createStudioAgent(bridge, runtime, chatSessionId) {
 }
 
 // 桥接登入后建画室：bridges.group／bridges.owner 是群聊与拥有者私讯的 SessionBridge，
-// rest 回覆原本那则请求，deliveries(messageId) 回传 Krita 实际回覆了几张（{ final, previews }）。
+// rest 回覆原本那则请求，deliveries(messageId) 回传 Krita 实际回覆了几张（{ final, previews }），
+// latest(messageId) 回传 Krita 这则请求目前画到的版本（{ job, revision, data }，#86 第 5 条）。
 export function connectStudio({
 	runtime,
 	bridges,
 	rest,
 	toGroupText = async (text) => text,
 	deliveries,
+	latest = () => undefined,
 	log = () => {},
 	...options
 }) {
@@ -1125,21 +1218,40 @@ export function connectStudio({
 			}
 		},
 		// 回覆原本那则；那则已经被删就让 Discord 拒绝（fail_if_not_exists），不贴成一般讯息。
-		notify: async (job, text, signal) =>
-			rest.request(
+		// 有「目前最好的版本」就附上那张图（#86 第 5 条）。
+		notify: async (job, text, signal, image) => {
+			const payload = {
+				content: job.guildId ? await toGroupText(text) : text,
+				allowed_mentions: { parse: [] },
+				message_reference: {
+					message_id: job.messageId,
+					fail_if_not_exists: true,
+				},
+			};
+			if (!image?.data?.length)
+				return rest.request(
+					'POST',
+					`/channels/${job.channelId}/messages`,
+					payload,
+					undefined,
+					signal,
+				);
+			const form = new FormData();
+			form.append('payload_json', JSON.stringify(payload));
+			form.append(
+				'files[0]',
+				new Blob([image.data], { type: 'image/png' }),
+				`${/^work-[0-9a-f]{24}$/.test(image.job ?? '') ? image.job : 'drawing'}-partial.png`,
+			);
+			return rest.request(
 				'POST',
 				`/channels/${job.channelId}/messages`,
-				{
-					content: job.guildId ? await toGroupText(text) : text,
-					allowed_mentions: { parse: [] },
-					message_reference: {
-						message_id: job.messageId,
-						fail_if_not_exists: true,
-					},
-				},
 				undefined,
+				form,
 				signal,
-			),
+			);
+		},
+		latest: (job) => latest(job.messageId),
 		log,
 		...options,
 	});

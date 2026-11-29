@@ -386,3 +386,24 @@ export function recordSources(record) {
 			: [record?.messageId];
 	return unique(list);
 }
+
+// discord_list_channels 的出口（#86 第 8 条）：以前在群聊也列出服务器所有频道的名字与主题（含不公开的）。
+// 群聊只列这里的人都看得到的：公开频道（isPublic，统一的可见性规则）与现在这个频道；分类只在底下有列出来的
+// 频道时才列（只装着不公开频道的分类，名字也不给）。full（主人私讯、本机私人会话）列全部。
+export function listableChannels(
+	rows,
+	{ isPublic = () => false, current, full = false } = {},
+) {
+	const list = Array.isArray(rows) ? rows : [];
+	if (full) return list;
+	const shown = list.filter(
+		(row) =>
+			row?.type !== 4 &&
+			(String(row?.id) === String(current ?? '') || isPublic(String(row?.id))),
+	);
+	const parents = new Set(shown.map((row) => String(row.parent_id ?? '')));
+	return list.filter(
+		(row) =>
+			shown.includes(row) || (row?.type === 4 && parents.has(String(row.id))),
+	);
+}

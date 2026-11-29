@@ -485,6 +485,25 @@ export class NaturalParticipation {
 		if (call && call.channelId === String(channelId)) call.tool++;
 	}
 
+	// #86 第 4 条：这则呼叫已经由工具（discord_send_message）在这个频道回过了。桥接用它决定这一轮最后的文字
+	// 还要不要送（2026-11-29 算数那则：工具附档回了一则，最后又多送一句「已將結果寫進檔案…」）。
+	answeredByTool(channelId, messageId) {
+		const call = this.calls.get(String(messageId));
+		return Boolean(
+			call && call.channelId === String(channelId) && call.tool > 0,
+		);
+	}
+
+	// 桥接略过了这一轮最后的文字（工具已经回过）：只记一行，不写内文。
+	droppedText(channelId, messageId) {
+		const call = this.calls.get(String(messageId));
+		if (!call || call.channelId !== String(channelId)) return;
+		call.dropped = (call.dropped ?? 0) + 1;
+		this.log(
+			`直接呼叫 略过重复的回话 #${call.messageId}（工具已经在这个频道回过）`,
+		);
+	}
+
 	// turn-guard 的事件（开始、结束）目前不需要做什么；保留接点给之后用。
 	turnEvent() {}
 

@@ -19,6 +19,7 @@ import {
 	createToolsLock,
 	groupId,
 	lockFileSystem,
+	lockReadiness,
 } from './tools-lock-core.mjs';
 
 export const name = 'tools-lock';
@@ -106,6 +107,13 @@ export function apply(ctx, config) {
 			},
 	);
 	let guarded = false;
+	// #86 第 11 条：三道拦截都确定了才印一次「上锁就绪」（或「上锁不完整」）；部署只认这一行。
+	let reported = false;
+	const report = () => {
+		if (reported) return;
+		reported = true;
+		journal(lockReadiness({ routed, clamped, guarded }));
+	};
 	ctx.inject(['approval'], (inner) => {
 		guarded = wrapMethod(
 			inner,
@@ -124,6 +132,7 @@ export function apply(ctx, config) {
 					return original.call(this, request, ...rest);
 				},
 		);
+		if (guarded) report();
 	});
 	journal(
 		`已上锁：工作区 ${classes
@@ -134,7 +143,11 @@ export function apply(ctx, config) {
 			.join('、')}` +
 			`，子程序改道 ${routed ? '有' : '没有'}，模式夹住 ${clamped ? '有' : '没有'}`,
 	);
+	if (guarded) report();
 	setTimeout(() => {
-		if (!guarded) journal('提权拦截还没接上（approval 服务不在）');
+		if (!guarded) {
+			journal('提权拦截还没接上（approval 服务不在）');
+			report();
+		}
 	}, 30000).unref?.();
 }

@@ -184,7 +184,7 @@ prepare() {
     $BUILD release "$NEW" "$HERE/../social"
   fi
   # 7. 工作区的 ACL（dsh 照旧能用；各工具帐号只多了自己工作区的读写权）。
-  undo_push "$PERMS restore '$STATE/perms-backup.json' --host-user '$HOST_USER' '$SRV/discord' '$SRV/owner' '$SRV/heartbeat'"
+  undo_push "$PERMS restore '$STATE/perms-backup.json' --host-user '$HOST_USER' --tools-user dsh-tools --tools-user dsh-tools-owner '$SRV/discord' '$SRV/owner' '$SRV/heartbeat'"
   local classes_args=()
   for cls in "${CLASSES[@]}"; do
     roots=$(field "$cls" 3)
@@ -197,6 +197,11 @@ prepare() {
   DONE=1
   trap - EXIT
   echo "prepare 完成（复原纪录留在 $STATE/undo.log，要撤掉整个 prepare 用 rollback.sh）。核对上面之后才跑 switch。"
+}
+
+# 这次启动以后，日志里有没有「上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有」。
+ready() {
+  $JOURNALCTL -u dsh.service --since "$1" -o cat --no-pager 2>/dev/null | grep -a -q -F '[tools-lock] 上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有'
 }
 
 switch() {
@@ -215,15 +220,19 @@ switch() {
   $FREEZE select "$ROOT" "$NEW"
   local since; since=$(date '+%Y-%m-%d %H:%M:%S')
   $SYSTEMCTL restart dsh.service
-  # 等它起来、而且日志里有「已上锁」；等不到就复原（切回旧 release、再重启）。
+  # 等它起来、而且日志里有「上锁就绪」（三道关键拦截都接上）；等不到、或印的是「上锁不完整」就复原
+  # （切回旧 release、再重启）。#86 第 11 条：以前只看「已上锁」，拦截没接上也会印那一行。
   local i ok=0
   for (( i=0; i<WAIT_SECS; i+=3 )); do
-    if $SYSTEMCTL is-active -q dsh.service && $JOURNALCTL -u dsh.service --since "$since" -o cat --no-pager 2>/dev/null | grep -a -q '\[tools-lock\] 已上锁'; then
+    if $SYSTEMCTL is-active -q dsh.service && ready "$since"; then
       ok=1; break
+    fi
+    if $JOURNALCTL -u dsh.service --since "$since" -o cat --no-pager 2>/dev/null | grep -a -q '\[tools-lock\] 上锁不完整'; then
+      break
     fi
     sleep 3
   done
-  [ "$ok" = 1 ] || { echo "dsh 没有起来，或日志里没有「已上锁」"; exit 5; }
+  [ "$ok" = 1 ] || { echo "dsh 没有起来，或日志里没有「上锁就绪」（关键拦截没有全部接上）"; exit 5; }
   date -u
   readlink "$ROOT/current"; $SYSTEMCTL is-active dsh.service
   DONE=1
@@ -238,14 +247,17 @@ check() {
   $SYSTEMCTL show -p MemoryMax -p MemoryHigh -p CPUQuotaPerSecUSec -p TasksMax "$NAME.slice"
   local since; since=$($SYSTEMCTL show -p ActiveEnterTimestamp --value dsh.service)
   echo "--- 上锁的日志"
-  journalctl -u dsh.service --since "$since" -o cat --no-pager | grep -a '\[tools-lock\]' | tail -5
+  $JOURNALCTL -u dsh.service --since "$since" -o cat --no-pager | grep -a '\[tools-lock\]' | tail -5 || true
   echo "--- 警告与错误（前 10 行）"
-  journalctl -u dsh.service --since "$since" -p warning -o cat --no-pager | head -10
+  $JOURNALCTL -u dsh.service --since "$since" -p warning -o cat --no-pager | head -10 || true
   echo "--- dsh 的群组"
-  local P; P=$($SYSTEMCTL show -p MainPID --value dsh.service); grep Groups "/proc/$P/status"
+  local P; P=$($SYSTEMCTL show -p MainPID --value dsh.service); grep Groups "/proc/$P/status" || true
   echo "--- 执行代理最近的错误"
-  journalctl --since "$since" -o cat --no-pager -u "$NAME-*@*" -p warning | tail -5
+  $JOURNALCTL --since "$since" -o cat --no-pager -u "$NAME-*@*" -p warning | tail -5 || true
   guard
+  # #86 第 11 条：三道关键拦截都接上（日志有「上锁就绪」）才算通过。
+  ready "$since" || { echo "日志里没有「上锁就绪」：关键拦截没有全部接上"; exit 6; }
+  echo "上锁就绪"
 }
 
 case "$STEP" in

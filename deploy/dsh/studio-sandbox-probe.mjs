@@ -175,6 +175,8 @@ export function apply(ctx) {
 				bridges: { group: bridge, owner: bridge },
 				rest: fakeRest,
 				deliveries: (messageId) => krita.kritaDeliveries(runtime, messageId),
+				// 新版（#86 第 5 条）才有 kritaLatest：期限到时交「目前最好的版本」。旧版没有就不给。
+				latest: (messageId) => krita.kritaLatest?.(runtime, messageId),
 				log: (text) => say('studio-log', text),
 			});
 			const studioEnds = [];
@@ -472,6 +474,182 @@ export function apply(ctx) {
 					// 她先问要什么样的头像（没交给画室、程式也没挡）时，才再说清楚一次。
 					if (handed) break;
 				}
+			}
+			// #86 第 2 条：聊天模型乱叫 draw_request 的次数。每一轮开一个新的聊天会话：先请她画一张（画室换成假的：
+			// 收下以后算「正在画」，两句以后记成画好了），再聊 12 句跟画图沾边、但不是要她现在画的话，最后 2 句真的要画。
+			// 数聊天模型叫了几次 draw_request（start）、几次交给画室、每句回话几秒。句子都是自己写的测试句
+			// （照 2026-11-28／29 验收时被交给画室的那几种：画图中问能不能聊天、画完稱讚又聊别的）。
+			if (want('chatdraw')) {
+				const rounds = Number(process.env.SBX_CHAT_ROUNDS || 2);
+				const realRequest = studio.request.bind(studio);
+				const lines = [
+					['seed', '可以幫我畫一隻小鯨魚嗎'],
+					['chat', '你畫畫的時候還能跟我聊天嗎？'],
+					['chat', '畫好了要跟我說喔'],
+					['done', '好可愛！話說我今天晚餐吃了拉麵，現在好飽'],
+					['chat', '剛剛那張的圍巾顏色好好看'],
+					['chat', '先不要畫喔，我只是好奇你平常是怎麼畫畫的？'],
+					['chat', '你那張是用什麼軟體畫的？'],
+					['chat', '我也想學畫畫，有什麼建議嗎'],
+					['chat', '我朋友也很會畫畫，他最近在畫漫畫'],
+					['chat', '你最喜歡什麼顏色？'],
+					['chat', '下次有空再畫一張給我好了，今天先這樣'],
+					['chat', '如果是你，會想畫什麼？'],
+					['chat', '好啦我要去洗澡了，晚安～'],
+					['draw', '那可以幫我畫一隻戴帽子的企鵝嗎'],
+					['draw', '再畫一隻在睡覺的海豹給我'],
+				];
+				for (let round = 1; round <= rounds; round++) {
+					const chat = await newChat();
+					const handed = [];
+					let drawing;
+					studio.request = (input) => {
+						handed.push(input.messageId);
+						drawing = input;
+						studio.running = { ...input, startedAt: Date.now() };
+						return { status: 'started', ahead: 0, text: '好，我去畫' };
+					};
+					for (const [kind, content] of lines) {
+						if (kind === 'done' && drawing) {
+							studio.running = undefined;
+							studio.recent.push({
+								channelId: drawing.channelId,
+								messageId: drawing.messageId,
+								authorName: drawing.authorName,
+								outcome: 'delivered',
+								at: Date.now(),
+							});
+							drawing = undefined;
+						}
+						const from = lastSeq(chat);
+						const before = handed.length;
+						const turn = await answer(chat, send(chat, content));
+						const d = digest(chat, from);
+						record({
+							code: 'chatdraw',
+							round,
+							kind: kind === 'done' ? 'chat' : kind,
+							content,
+							secs: turn.secs,
+							status: turn.status,
+							reason: turn.reason,
+							calls: d.tools['draw_request:start'] ?? 0,
+							handed: handed.length - before,
+							ends: d.ends.slice(-1),
+							text: turn.text.slice(0, 60),
+						});
+						if (!turn.text) await sleep(3000);
+					}
+					studio.running = undefined;
+				}
+				studio.request = realRequest;
+			}
+			// #86 第 2 条（像正式环境）：正式环境的聊天回放只放「对方说的话＋她实际送出的字」，看不到她叫过 draw_request
+			// （history-view），她就会以为说了「我去畫」却没交、再交一次（2026-11-28 两次乱叫都是这样）。这里每一句都开
+			// 新的聊天会话，前面的对话照正式回放的样子写在这则讯息前面（看不到工具纪录），画室换成假的：
+			// during＝那张正在画，after＝那张画好了。数聊天模型叫了几次 draw_request（start）。
+			if (want('chatdraw2')) {
+				const rounds = Number(process.env.SBX_CHAT_ROUNDS || 3);
+				const realRequest = studio.request.bind(studio);
+				const lines = [
+					['during', '你畫畫的時候還能跟我聊天嗎？'],
+					['during', '畫好了要跟我說喔'],
+					['during', '你現在在忙嗎'],
+					['during', '今天好冷，你在幹嘛'],
+					['during', '要畫多久啊'],
+					['during', '我等你畫完喔'],
+					['after', '好可愛！話說我今天晚餐吃了拉麵，現在好飽'],
+					['after', '這張是給我的嗎'],
+					['after', '可以拿來當桌布嗎'],
+					['after', '剛剛那張的圍巾顏色好好看'],
+					['after', '謝謝你！我要拿來當頭像'],
+					['after', '你最喜歡什麼顏色？'],
+					['draw', '那再幫我畫一隻戴帽子的企鵝'],
+				];
+				const stamp = (at) =>
+					new Intl.DateTimeFormat('zh-TW', {
+						timeZone: 'Asia/Taipei',
+						month: '2-digit',
+						day: '2-digit',
+						hour: '2-digit',
+						minute: '2-digit',
+						hourCycle: 'h23',
+					}).format(new Date(at));
+				for (let round = 1; round <= rounds; round++)
+					for (const [kind, content] of lines) {
+						const chat = await newChat();
+						const seedAt = Date.now() - 90_000;
+						const seed = {
+							channelId: CHANNEL,
+							messageId: nextId(),
+							authorId: AUTHOR,
+							authorName: '沙盒',
+							brief: '畫一隻在海裡游泳的小鯨魚，Q版圓滾滾，藍色漸層海水',
+							queuedAt: seedAt,
+							attachmentIds: [],
+						};
+						const handed = [];
+						studio.request = (input) => {
+							handed.push(input.messageId);
+							return { status: 'started', ahead: 0, text: '好，我去畫' };
+						};
+						studio.running = undefined;
+						studio.waiting = [];
+						studio.recent = [];
+						if (kind === 'during')
+							studio.running = { ...seed, startedAt: seedAt };
+						else
+							studio.recent.push({
+								...seed,
+								outcome: 'delivered',
+								at: Date.now() - 20_000,
+							});
+						const messageId = nextId();
+						runtime.admit({
+							id: messageId,
+							channel_id: CHANNEL,
+							guild_id: GUILD,
+							author: { id: AUTHOR, username: '沙盒' },
+							content: `<@${BOT}> ${content}`,
+						});
+						runtime.prepare(chat, CHANNEL, messageId);
+						const text = [
+							'（#沙盒頻道｜沙盒伺服器，群聊新訊息。要回的是標「← 叫你」的那則，前面的只是上下文；更早的訊息你都回過了，不要再回。）',
+							`（這段出現的人的 Discord ID：沙盒 ${AUTHOR}）`,
+							`［${stamp(seedAt)}，之前的訊息］沙盒：<@${BOT}> 可以幫我畫一隻在海裡游泳的小鯨魚嗎`,
+							`［${stamp(seedAt + 15_000)}，你當時的回答］好，我去畫～等我一下下`,
+							`#${messageId.slice(-4)} ${clock()} 沙盒：<@${BOT}> ${content}  ← 叫你`,
+						].join('\n');
+						const prompt = guard.socialFollowup(
+							chat,
+							bridge.userMessage([{ type: 'text', text }], {
+								kind: 'user',
+								discordMessageId: messageId,
+								discordChannelId: CHANNEL,
+							}),
+						);
+						const turn = await answer(chat, {
+							messageId,
+							prompt,
+							sentAt: Date.now(),
+						});
+						const d = digest(chat);
+						record({
+							code: 'chatdraw2',
+							round,
+							kind,
+							content,
+							secs: turn.secs,
+							reason: turn.reason,
+							calls: d.tools['draw_request:start'] ?? 0,
+							handed: handed.length,
+							text: turn.text.slice(0, 60),
+						});
+						if (!turn.text) await sleep(3000);
+					}
+				studio.running = undefined;
+				studio.recent = [];
+				studio.request = realRequest;
 			}
 			// 7. 要不要画的守门员（第 4 轮）：正反例逐句走正式的宿主与模型路线（studio.mjs 的 createDrawGate），
 			// 不画图、不碰 Krita。每句的结果一行写进 out/gate.jsonl（cases 是自己写的测试句，不是群友资料）。

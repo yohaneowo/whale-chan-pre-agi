@@ -443,7 +443,8 @@ export function lockFileSystem(Base, LocalBase, FsError, lock, io) {
 					signal,
 				);
 				// 新档（DSH 建成 0600）：经由开好的档改成那个帐号读写得到（不照路径改，名字随时可能被换掉）。
-				if (out?.operation === 'create') await io.share(via, cls);
+				// #86 第 9 条：建好到分享之间名字可能被换成同一个资料夹里别的档，所以只分享内容正是这次写的那个档。
+				if (out?.operation === 'create') await io.share(via, cls, content);
 				return {
 					...out,
 					before: out?.before == null ? out?.before : verifiedBefore,
@@ -599,7 +600,9 @@ export function createBrokerIO({ timeoutMs = 5000, deps }) {
 		// 她用写档工具新建的档（DSH 建成 0600）：改成那个帐号读写得到。第 1 轮审查 High 3：不照路径改——
 		// 先开那个名字（不跟随捷径），确认是 dsh 自己建的一般档、只有一个名字，再对开好的档 fchown／fchmod。
 		// 名字被换成捷径或别人的档就不改（回 false）。工作区有预设 ACL，0660 就让那个帐号读写得到。
-		async share(path, cls) {
+		// #86 第 9 条：给了 content（这次写进去的字）就再核对开到的档内容正是它——建好到分享之间，名字被换成
+		// 同一个资料夹里别的 dsh 的档（大小、内容不一样），就不改。
+		async share(path, cls, content) {
 			let handle;
 			try {
 				handle = await fsp.open(
@@ -615,6 +618,23 @@ export function createBrokerIO({ timeoutMs = 5000, deps }) {
 					typeof process.getuid === 'function' ? process.getuid() : info.uid;
 				if (!info.isFile() || info.nlink !== 1 || info.uid !== uid)
 					return false;
+				if (content !== undefined) {
+					const want = Buffer.from(String(content), 'utf8');
+					if (info.size !== want.length) return false;
+					const got = Buffer.alloc(want.length);
+					let at = 0;
+					while (at < got.length) {
+						const { bytesRead } = await handle.read(
+							got,
+							at,
+							got.length - at,
+							at,
+						);
+						if (!bytesRead) break;
+						at += bytesRead;
+					}
+					if (at !== want.length || !got.equals(want)) return false;
+				}
 				if (Number.isInteger(cls?.gid))
 					await handle.chown(info.uid, cls.gid).catch(() => {});
 				await handle.chmod(0o660);
@@ -635,6 +655,16 @@ export function createBrokerIO({ timeoutMs = 5000, deps }) {
 		readBytesAt: (path) => fsp.readFile(path),
 		writeBytesAt: (path, data) => fsp.writeFile(path, data, { mode: 0o600 }),
 	};
+}
+
+// #86 第 11 条：三道关键拦截（子程序改道、会话模式夹住、提权拦截）都接上，才算上锁就绪。
+// 部署的切换与检查只认 READY_LINE 这一行（以前只看「已上锁」，拦截没接上也会印那一行）。
+export const READY_LINE = '上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有';
+export function lockReadiness({ routed, clamped, guarded } = {}) {
+	const mark = (value) => (value === true ? '有' : '没有');
+	return routed === true && clamped === true && guarded === true
+		? READY_LINE
+		: `上锁不完整：子程序改道 ${mark(routed)}，模式夹住 ${mark(clamped)}，提权拦截 ${mark(guarded)}（不能切换）`;
 }
 
 // /etc/group 里某个群组的 gid（找不到回 undefined）。

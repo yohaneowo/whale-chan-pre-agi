@@ -871,6 +871,101 @@ test('频道可见性（第 3 轮）：断线期间漏收 THREAD_DELETE，重连
 	assert.equal(visibility.isPublic('44444'), true);
 });
 
+// 第 6 条（#86）：断线期间漏收 THREAD_DELETE，重连只送 GUILD_CREATE（整个闸道没有重连，generation 不变）。
+// 断线前发出去的旧查询比较晚才回来（回的是删掉以前的资料）：查询要绑版本，晚到的旧结果不采用。
+test('频道可见性（#86 第 6 条）：查询绑版本，变动以前发出去、晚到的旧结果不采用（漏收 THREAD_DELETE）', async () => {
+	const VIEW = 1n << 10n;
+	const HISTORY = 1n << 16n;
+	const held = [];
+	const gone = new Set();
+	let flaky = false;
+	const visibility = new ChannelVisibility(async (path) => {
+		if (path === '/guilds/90000')
+			return {
+				id: '90000',
+				roles: [{ id: '90000', permissions: String(VIEW | HISTORY) }],
+			};
+		if (path === '/guilds/90000/channels')
+			return [{ id: '11111', name: 'a-room', permission_overwrites: [] }];
+		const id = /^\/channels\/(\d+)$/.exec(path)?.[1];
+		if (id === '44444') {
+			// 第一次问（断线以前）：卡住，之后才回「还在」（删掉以前的资料）。
+			if (!held.length) {
+				const row = {
+					id,
+					guild_id: '90000',
+					type: 11,
+					parent_id: '11111',
+					name: 'thread',
+				};
+				return new Promise((resolve) => held.push(() => resolve(row)));
+			}
+			if (flaky) throw new Error('discord REST 500');
+			if (gone.has(id)) throw new Error('discord REST 404 {"code": 10003}');
+		}
+		throw new Error('500');
+	});
+	await visibility.warm('90000');
+	// 1. 断线以前问了讨论串，回应还没到。
+	const old = visibility.warmChannel('44444');
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	assert.equal(held.length, 1, '（前提）旧查询发出去了');
+	// 2. 断线期间讨论串被删，THREAD_DELETE 没收到；恢复时只送来 GUILD_CREATE。
+	gone.add('44444');
+	visibility.observe({ t: 'GUILD_CREATE', d: { id: '90000' } });
+	await visibility.warm('90000');
+	// 3. 旧查询这时才回来（回的是删掉以前的「还在」）。
+	held[0]();
+	await old;
+	assert.equal(
+		visibility.isPublic('44444'),
+		false,
+		'变动以前发出去的旧查询晚到，不能把删掉的讨论串当成公开',
+	);
+	// 4. 新的查询问到 404：记成删掉。
+	await visibility.warmChannel('44444');
+	assert.equal(visibility.isPublic('44444'), false);
+	assert.ok(visibility.removed.has('44444'));
+
+	// 同一个讨论串有两次查询：先发的晚回来，不能盖掉后发的（后发的问到出错、不算公开）。
+	const second = new ChannelVisibility(async (path) => {
+		if (path === '/guilds/90000')
+			return {
+				id: '90000',
+				roles: [{ id: '90000', permissions: String(VIEW | HISTORY) }],
+			};
+		if (path === '/guilds/90000/channels')
+			return [{ id: '11111', name: 'a-room', permission_overwrites: [] }];
+		if (path === '/channels/66666') {
+			if (flaky) throw new Error('discord REST 500');
+			const row = {
+				id: '66666',
+				guild_id: '90000',
+				type: 11,
+				parent_id: '11111',
+				name: 'thread-2',
+			};
+			return new Promise((resolve) => held.push(() => resolve(row)));
+		}
+		throw new Error('500');
+	});
+	await second.warm('90000');
+	held.length = 0;
+	const first = second.warmChannel('66666');
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	second.observe({ t: 'GUILD_CREATE', d: { id: '90000' } });
+	flaky = true;
+	await second.warm('90000');
+	await second.warmChannel('66666');
+	held[0]();
+	await first;
+	assert.equal(
+		second.isPublic('66666'),
+		false,
+		'后发的查询出错（不知道还在不在），先发的旧结果不能补上',
+	);
+});
+
 test('行为规则写着 keeper 的几条，用她的口吻', () => {
 	for (const rule of [
 		'記得不等於要說',

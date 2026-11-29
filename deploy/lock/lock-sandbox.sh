@@ -187,7 +187,7 @@ echo "----- after the host stopped (root checks)"
 stat -c 'hostfile %a %U:%G' "$SBX/srv/hostfile"
 # 回滚（High 4）：探针里她的 bash 把记录过的 recorded.txt 换成指到 hostfile2 的捷径；root 照备份还原后 hostfile2 不能变。
 stat -c 'hostfile2 before restore %a %U:%G' "$SBX/srv/hostfile2"
-python3 "$SRC/lock/perms.py" restore "$SBX/perms-backup.json" --host-user nobody "$SBX/srv/discord" "$SBX/srv/owner" 2>&1 | tail -2 || true
+python3 "$SRC/lock/perms.py" restore "$SBX/perms-backup.json" --host-user nobody --tools-user "$TG" --tools-user "$TO" "$SBX/srv/discord" "$SBX/srv/owner" 2>&1 | tail -2 || true
 H2=$(stat -c '%a %U:%G' "$SBX/srv/hostfile2")
 echo "hostfile2 after restore $H2"
 if [ "$H2" = "600 nobody:nogroup" ]; then echo "PASS [挡住] 回滚不跟随捷径（hostfile2 没被改）"; else echo "FAIL [挡住] 回滚跟着捷径改了 hostfile2（$H2）"; fi

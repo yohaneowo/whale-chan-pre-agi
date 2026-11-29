@@ -41,7 +41,7 @@ $SYSTEMCTL reset-failed "$NAME-*@*.service" 2>/dev/null || true
 if [ -e "$STATE/perms-backup.json" ]; then
   extra=("$SRV/discord" "$SRV/owner")
   [ -d "$SRV/heartbeat" ] && extra+=("$SRV/heartbeat")
-  $PY "$HERE/perms.py" restore "$STATE/perms-backup.json" --host-user dsh "${extra[@]}"
+  $PY "$HERE/perms.py" restore "$STATE/perms-backup.json" --host-user dsh --tools-user dsh-tools --tools-user dsh-tools-owner "${extra[@]}"
 else
   echo "找不到 $STATE/perms-backup.json，权限没有还原"
 fi

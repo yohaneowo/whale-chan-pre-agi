@@ -6,6 +6,7 @@ import * as fsp from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import { join } from 'node:path';
+import { URL } from 'node:url';
 import process from 'node:process';
 import { test } from 'node:test';
 import { clearTimeout, setTimeout } from 'node:timers';
@@ -14,8 +15,10 @@ import {
 	NO_WORKSPACE_TEXT,
 	createBrokerIO,
 	createToolsLock,
+	READY_LINE,
 	groupId,
 	lockFileSystem,
+	lockReadiness,
 } from './tools-lock-core.mjs';
 
 class FsError extends Error {
@@ -141,7 +144,8 @@ function fakeIO({ allowed = {}, same = true } = {}) {
 		},
 		fdPath: (fd) => `/proc/self/fd/${fd}`,
 		lstatId: async (path) => ({ dev: '1', ino: String(path.length) }),
-		share: async (path, cls) => log.push(['share', path, cls?.name]),
+		share: async (path, cls, content) =>
+			log.push(['share', path, cls?.name, content]),
 		scratch: async () => ({
 			path: '/scratch',
 			remove: async () => log.push(['scratch-removed']),
@@ -595,3 +599,89 @@ test(
 		}
 	},
 );
+
+// #86 第 9 条：写档工具建好新档、还没分享（改成工具帐号读得到）之前，名字被换成同一个资料夹里别的 dsh 的档：
+// 以前照名字开、只看是不是 dsh 的一般档，就把换进来的档也分享出去了。改成只分享内容正是这次写的那个档。
+test(
+	'#86 第 9 条：新档分享只认内容正是这次写的那个档；名字被换成别的档就不分享',
+	{
+		skip: process.platform !== 'linux' && '要 Linux（O_NOFOLLOW、fchmod）',
+	},
+	async () => {
+		const dir = await fsp.mkdtemp(join(os.tmpdir(), 'tools-lock-share2-'));
+		try {
+			const io = createBrokerIO({
+				deps: { net, fsp, os, Buffer, setTimeout, clearTimeout },
+			});
+			// 她写的是 print(1)；名字却被换成另一个 dsh 的档（内容是别的）。
+			const swapped = join(dir, 'new.py');
+			await fsp.writeFile(swapped, 'CANARY-other-file', { mode: 0o600 });
+			await fsp.chmod(swapped, 0o600);
+			assert.equal(
+				await io.share(swapped, { name: 'group' }, 'print(1)'),
+				false,
+			);
+			assert.equal(
+				(await fsp.stat(swapped)).mode & 0o777,
+				0o600,
+				'换进来的档不能被改成工具帐号读得到',
+			);
+			const real = join(dir, 'real.py');
+			await fsp.writeFile(real, 'print(1)', { mode: 0o600 });
+			await fsp.chmod(real, 0o600);
+			assert.equal(await io.share(real, { name: 'group' }, 'print(1)'), true);
+			assert.equal((await fsp.stat(real)).mode & 0o777, 0o660);
+		} finally {
+			await fsp.rm(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+test('写档工具分享新档时，把这次写的内容一起交给 share（核对是不是同一个档）', async () => {
+	const { fs, io, inTool } = setup({
+		allowed: { '/ws/new.py': 'ENOENT', '/ws': ['create'] },
+	});
+	await inTool('write', () =>
+		fs.writeText(
+			target('/ws/new.py'),
+			'print(1)',
+			{ kind: 'createIfAbsent' },
+			undefined,
+			{ mode: 'workspace-write', workspaceRoot: '/ws' },
+		),
+	);
+	const row = io.log.find((entry) => entry[0] === 'share');
+	assert.equal(row?.[3], 'print(1)');
+});
+
+// #86 第 11 条：部署切换以前只看日志有没有「已上锁」，三道关键拦截没接上也会印那一行。
+test('#86 第 11 条：三道拦截都接上才印「上锁就绪」；部署脚本认的就是这一行', async () => {
+	assert.equal(
+		lockReadiness({ routed: true, clamped: true, guarded: true }),
+		READY_LINE,
+	);
+	for (const missing of ['routed', 'clamped', 'guarded']) {
+		const line = lockReadiness({
+			routed: true,
+			clamped: true,
+			guarded: true,
+			[missing]: false,
+		});
+		assert.notEqual(line, READY_LINE);
+		assert.match(line, /上锁不完整/);
+	}
+	assert.match(lockReadiness({}), /上锁不完整/);
+	const { readFile } = fsp;
+	const here = new URL('.', import.meta.url);
+	const plugin = await readFile(new URL('tools-lock.mjs', here), 'utf8');
+	assert.match(plugin, /lockReadiness\(\{ routed, clamped, guarded \}\)/);
+	const deploy = await readFile(new URL('../lock/deploy.sh', here), 'utf8');
+	assert.ok(
+		deploy.includes(`'[tools-lock] ${READY_LINE}'`),
+		'deploy.sh 等的是同一行',
+	);
+	assert.ok(
+		!deploy.includes(String.raw`grep -a -q '\[tools-lock\] 已上锁'`),
+		'不再只认「已上锁」',
+	);
+});

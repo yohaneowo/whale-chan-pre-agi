@@ -133,7 +133,7 @@ function runtimeAt(t) {
 
 const agentAt = (cwd) => ({ session: { header: { cwd } } });
 
-test('High 1：群聊会话附不了主人私讯工作区的档；私讯会话附得了两边的', async (t) => {
+test('High 1：群聊会话附不了主人私讯工作区的档；私讯会话附得了自己的', async (t) => {
 	const { runtime, groupRoot, ownerRoot, heartbeat } = runtimeAt(t);
 	const plan = join(ownerRoot, 'plan.png');
 	writeFileSync(plan, Buffer.from('owner-only'));
@@ -163,15 +163,91 @@ test('High 1：群聊会话附不了主人私讯工作区的档；私讯会话�
 		(await send.execute(args(plan), { agent: agentAt(ownerRoot) })).ok,
 		true,
 	);
-	assert.equal(
-		(await send.execute(args(art), { agent: agentAt(ownerRoot) })).ok,
-		true,
-	);
 	assert.deepEqual(workspaceRoots(runtime, agentAt(groupRoot)).roots, [
 		groupRoot,
 		heartbeat,
 	]);
 });
+
+// #86 第 9 条：主人私讯的附件以前可以从整个 /srv/dsh 拿（群聊工作区、心跳的都拿得到），缩成私讯自己的工作区。
+test('#86 第 9 条：主人私讯的附件只收私讯自己工作区的档（不再是整个 /srv/dsh）', async (t) => {
+	const { runtime, groupRoot, ownerRoot, heartbeat } = runtimeAt(t);
+	const art = join(groupRoot, 'art.png');
+	writeFileSync(art, Buffer.from('group-art'));
+	const beat = join(heartbeat, 'beat.png');
+	writeFileSync(beat, Buffer.from('heartbeat-art'));
+	const send = discordTools(runtime, async (text) => text).find(
+		(tool) => tool.name === 'discord_send_message',
+	);
+	const args = (file) => ({
+		channel_id: '700000001',
+		content: 'x',
+		files: [file],
+	});
+	assert.equal(
+		(await send.execute(args(art), { agent: agentAt(ownerRoot) })).ok,
+		false,
+		'私讯不能附群聊工作区的档',
+	);
+	assert.equal(
+		(await send.execute(args(beat), { agent: agentAt(ownerRoot) })).ok,
+		false,
+		'私讯不能附心跳工作区的档',
+	);
+	assert.deepEqual(workspaceRoots(runtime, agentAt(ownerRoot)).roots, [
+		ownerRoot,
+	]);
+});
+
+// #86 第 9 条：做好的东西（下载的静态图、格子图）以前是核对完资料夹再照路径写；核对完到写之间，
+// 工具帐号把资料夹换成指到别的范围的捷径，dsh 就写到那里去。改成照开好的资料夹写。
+test(
+	'#86 第 9 条：放图的资料夹在核对后被换成捷径（指到别的范围），图不会写到那里',
+	{ skip: process.platform !== 'linux' && '要 Linux（捷径与 /proc/self/fd）' },
+	async (t) => {
+		const { runtime, groupRoot, ownerRoot } = runtimeAt(t);
+		const { gifToolkit } = await import('./gif-tools.mjs');
+		const frames = join(groupRoot, '.discord-uploads', 'gif-frames');
+		mkdirSync(frames, { recursive: true });
+		const elsewhere = join(ownerRoot, 'landing');
+		mkdirSync(elsewhere);
+		// 核对资料夹那一步（realpath 工作区）之后马上换掉。
+		let swapped = false;
+		const original = fs.realpathSync;
+		mock.method(fs, 'realpathSync', (value, ...rest) => {
+			const real = original(value, ...rest);
+			if (!swapped && String(value) === groupRoot) {
+				rmSync(frames, { recursive: true, force: true });
+				symlinkSync(elsewhere, frames);
+				swapped = true;
+			}
+			return real;
+		});
+		syncBuiltinESMExports();
+		mock.method(globalThis, 'fetch', async () => ({
+			ok: true,
+			status: 200,
+			headers: new Map([['content-type', 'image/png']]),
+			arrayBuffer: async () => Buffer.from('PNG-downloaded'),
+		}));
+		t.after(() => {
+			mock.restoreAll();
+			syncBuiltinESMExports();
+		});
+		const { imageForOjousama } = gifToolkit(runtime);
+		await imageForOjousama(
+			'https://example.test/a.png',
+			undefined,
+			agentAt(groupRoot),
+		).catch(() => undefined);
+		assert.equal(swapped, true, '测试有真的换掉资料夹');
+		assert.deepEqual(
+			fs.readdirSync(elsewhere),
+			[],
+			'图不能写进别的范围（换进来的捷径指的地方）',
+		);
+	},
+);
 
 test('High 1：群聊会话的 gif_frames 不收主人私讯工作区的档', async (t) => {
 	const { runtime, groupRoot, ownerRoot } = runtimeAt(t);

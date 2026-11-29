@@ -405,6 +405,40 @@ class Round1Perms(unittest.TestCase):
             self.assertEqual(os.stat(os.path.join(outside, "inner.txt")).st_mode & 0o777, 0o600)
             self.assertTrue(os.path.islink(os.path.join(ws, "a.txt")))
 
+    def test_restore_leaves_unbacked_paths_alone(self):
+        """#86 第 9 条：备份里没有的路径，只改工具帐号自己建的、只有一个名字的；别的（dsh 自己后来建的、多个名字的）不碰。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            outside = os.path.join(tmp, "outside")
+            os.makedirs(ws)
+            os.makedirs(outside)
+            Path(ws, "old.txt").write_text("o")
+            backup = os.path.join(tmp, "b.json")
+            perms.backup(backup, [ws])
+            mine = Path(ws, "later-by-host.txt")
+            mine.write_text("h")
+            os.chmod(mine, 0o644)
+            elsewhere = Path(outside, "keep.txt")
+            elsewhere.write_text("k")
+            os.chmod(elsewhere, 0o644)
+            os.link(elsewhere, os.path.join(ws, "second-name.txt"))
+            me = os.getuid()
+            tools = 60011
+            made = None
+            if os.geteuid() == 0:
+                made = Path(ws, "made-by-tools.txt")
+                made.write_text("t")
+                os.chown(made, tools, tools)
+                os.chmod(made, 0o664)
+                os.chown(elsewhere, tools, tools)
+            perms.restore(backup, pwd.getpwuid(me).pw_name, [ws], {tools})
+            self.assertEqual(mine.stat().st_mode & 0o777, 0o644, "dsh 自己后来建的不碰")
+            self.assertEqual(elsewhere.stat().st_mode & 0o777, 0o644, "多个名字的档（外面的档）不碰")
+            if made is not None:
+                self.assertEqual(made.stat().st_mode & 0o777, 0o600, "工具帐号建的改回 dsh 的")
+                self.assertEqual(made.stat().st_uid, me)
+                self.assertEqual(elsewhere.stat().st_uid, tools)
+
     def test_apply_keeps_each_workspace_to_its_own_account(self):
         """High 1：群聊工作区只给群聊帐号、私讯工作区只给私讯帐号；/srv/dsh 两个都只能进去看清单。"""
         with tempfile.TemporaryDirectory() as tmp:
@@ -487,7 +521,13 @@ case "$name" in
   systemctl) if [ "$1" = is-active ]; then
                case "$*" in *dsh.service*) [ "${DSH_ACTIVE:-1}" = 1 ] || exit 3 ;; esac
              fi ;;
-  journalctl) [ "${DSH_LOCKED:-1}" = 1 ] && echo "[tools-lock] 已上锁：工作区 group、owner" ;;
+  journalctl) case "${DSH_LOCKED:-1}" in
+                1) echo "[tools-lock] 已上锁：工作区 group、owner，子程序改道 有，模式夹住 有"
+                   echo "[tools-lock] 上锁就绪：子程序改道 有，模式夹住 有，提权拦截 有" ;;
+                partial) echo "[tools-lock] 已上锁：工作区 group、owner，子程序改道 没有，模式夹住 有"
+                         echo "[tools-lock] 上锁不完整：子程序改道 没有，模式夹住 有，提权拦截 有（不能切换）" ;;
+                noguard) echo "[tools-lock] 已上锁：工作区 group、owner，子程序改道 有，模式夹住 有" ;;
+              esac ;;
   runuser) case "$*" in
              *group.sock*) printf 'whoami=dsh-tools\nmemory: denied\n.env: denied\nowner workspace: denied\nprobe\n'
                            [ -n "${SMOKE_LEAK:-}" ] && echo "MEMORY READABLE" ;;
@@ -591,6 +631,24 @@ class Round1Deploy(unittest.TestCase):
         out = self.deploy("switch")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(os.readlink(self.root / "current"), "releases/new")
+
+    def test_switch_needs_every_interceptor(self):
+        # #86 第 11 条：日志有「已上锁」，但子程序改道没接上、或提权拦截一直没接上：不能切换，要切回旧的。
+        for state in ("partial", "noguard"):
+            with self.subTest(state=state):
+                os.unlink(self.root / "current")
+                os.symlink("releases/old", self.root / "current")
+                (self.root / "releases/new").mkdir(exist_ok=True)
+                out = self.deploy("switch", DSH_LOCKED=state)
+                self.assertNotEqual(out.returncode, 0, out.stdout)
+                self.assertEqual(os.readlink(self.root / "current"), "releases/old")
+                self.assertIn("上锁就绪", out.stdout)
+
+    def test_check_needs_every_interceptor(self):
+        out = self.deploy("check", DSH_LOCKED="partial", GUARD_LOG=os.devnull)
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        out = self.deploy("check", GUARD_LOG=os.devnull)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
 
 if __name__ == "__main__":
