@@ -628,7 +628,8 @@ test('桥接的回合提示不发进群里；输出太长再给一轮精简，�
 	);
 });
 
-test('群聊提示里的私讯内容标成私下；私讯时附上群里刚发生的事；私讯也交给背景整理并标私下', async (t) => {
+// 跟 VM 现行 release 对齐（#1 的基准提交）：别的频道（私讯、别的群）的内容不再混进这个频道的提示。
+test('群聊提示不带私讯的内容；私讯提示不带群里的内容；私讯也交给背景整理并标私下', async (t) => {
 	const f = await fixture(t, { decision: { speak: false, reason: '不用' } });
 	const batches = [];
 	f.participation.consolidate = async (lines, place, options) => {
@@ -643,17 +644,16 @@ test('群聊提示里的私讯内容标成私下；私讯时附上群里刚发�
 	assert.equal(batches[0].options.private, true, '私讯整理标成私下');
 	await f.receive(message('鯨魚娘 在嗎'));
 	const groupPrompt = f.delivered.at(-1).text;
-	assert.ok(
-		groupPrompt.includes('（你最近私訊裡跟站長聊的，私下的事，群裡別提：）'),
-	);
+	assert.ok(!groupPrompt.includes('私訊'), '群聊提示不带私讯');
+	assert.ok(!groupPrompt.includes('搬家'), '群聊提示不带私讯的内容');
 	f.participation.recordReply('room', '在啦', 'r2', 'owner');
 	await f.receive(
 		message('今晚吃什麼', { author: { id: 'friend', username: '阿明' } }),
 	);
 	await f.receive(dm('群裡剛剛在聊什麼'));
 	const dmPrompt = f.delivered.at(-1).text;
-	assert.ok(dmPrompt.includes('（站長私訊你：）\n群裡剛剛在聊什麼'));
-	assert.ok(dmPrompt.includes('阿明：今晚吃什麼'));
+	assert.ok(dmPrompt.includes('群裡剛剛在聊什麼'));
+	assert.ok(!dmPrompt.includes('今晚吃什麼'), '私讯提示不带群里的内容');
 });
 
 test('提示里附上这段出现的人的 Discord ID', async (t) => {
@@ -747,7 +747,7 @@ test('聊天记录标出这个服务器的群主，名字冒充不来', async (t
 	assert.deepEqual(asked, ['guild'], '十分钟内只查一次');
 });
 
-test('她知道自己在哪个频道，也看得到最近有参与的别的频道（只附一次）', async (t) => {
+test('她知道自己在哪个频道；别的频道的内容不混进这个频道的提示', async (t) => {
 	const f = await fixture(t, { decision: { speak: false, reason: '不用' } });
 	f.participation.channelLabel = async (id) => ({
 		channel: id === 'room' ? 'general' : '魚缸',
@@ -761,16 +761,12 @@ test('她知道自己在哪个频道，也看得到最近有参与的别的频�
 	await f.receive(message('优质', { channel_id: 'fishbowl', ...xiaoluo }));
 	await f.receive(message('鲸鱼娘 你剛在魚缸說什麼'));
 	const text = f.delivered.at(-1).text;
-	assert.ok(text.includes('（你最近在 #魚缸｜測試服：）'));
-	assert.ok(text.includes('你：發出去了 有看到嗎'));
-	assert.ok(text.includes('小羅：优质'));
 	assert.ok(text.includes('（#general｜測試服，群聊新訊息'));
+	assert.ok(!text.includes('（你最近在'), '别的频道不附');
 	assert.ok(
-		text.indexOf('魚缸｜測試服：') < text.indexOf('#general｜測試服，'),
-		'别的频道放前面，当前对话在最后',
+		!text.includes('發出去了') && !text.includes('优质'),
+		'别的频道的内容不附',
 	);
-	await f.receive(message('鲸鱼娘 還有呢'));
-	assert.ok(!f.delivered.at(-1).text.includes('魚缸'), '看过的不重附');
 });
 
 test('群聊累积一批或安静一阵子就交给背景整理，指令不算；私讯也整理（标私下）', async (t) => {

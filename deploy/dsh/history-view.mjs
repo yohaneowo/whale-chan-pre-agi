@@ -25,6 +25,8 @@ function replayText(current,native,live) {
 // 只用这里的，不从会话里抓（会话里有心跳另开一轮的定时输出、没送出去的草稿）。只记这次启动以后送出的。
 const sentReplies=new Map();
 const sentText=(channel,event)=>(sentReplies.get(channel+':'+event)??[]).join('\n').trim();
+// #1 心跳在频道会话里跑的那一轮：会话 → 那一轮的提示讯息与频道（心跳开始时登记，结束就拿掉）。
+const heartbeatTurns=new Map();
 // 接上的回答用宿主产生的 assistant 讯息当形状（同一轮她自己的回答；没有就用之前最近一则），文字换成实际送出的。
 function replyShape(session,whole,seq,start) {
 	let shape;
@@ -72,7 +74,7 @@ function derivedWithoutCursor(session,event) {
 	return {...message,source};
 }
 
-async function replay(material,target,signal,liveId) {
+async function replay(material,target,signal,liveId,recent=false) {
 	const sources=new Map();
 	for (const event of material) {
 		const source=origin(event);
@@ -83,7 +85,8 @@ async function replay(material,target,signal,liveId) {
 	// 聊天（有当轮讯息）时，太久以前的不再当成眼前的对话回放。时间照 Discord 讯息本身（讯息编号里的时间），
 	// 不照进会话的时间（很晚才进会话的旧讯息也算旧的；部署前审查）。
 	const since=Date.now()-REPLAY_MAX_AGE_MS;
-	const chosen=[...sources].filter(([id])=>!liveId || id===liveId || snowflakeTime(id)>=since).slice(-26);
+	// #1：心跳那一轮没有当轮讯息，也照同样的时限（眼前的对话只算 6 小时内的）。
+	const chosen=[...sources].filter(([id])=>(!liveId && !recent) || id===liveId || snowflakeTime(id)>=since).slice(-26);
 	const eligible=await authority.eligible(target,chosen.map(([id])=>id),signal);
 	const permitted=chosen.filter(([id])=>eligible.has(id));
 	if (!permitted.length || (liveId && !eligible.has(liveId))) return [];
@@ -120,10 +123,11 @@ function loopNotice(message) {
 	return message?.source?.kind==='loop-guard' && message.source.form==='notice';
 }
 
-function authoredInThisTurn(metadata, continueDiscord) {
+function authoredInThisTurn(metadata, continueDiscord, heartbeatId) {
 	const live=new Set((metadata.live??[]).filter(message=>
 		['user','schedule','agent-message','subagent-settled'].includes(message?.source?.kind) ||
-		(continueDiscord && loopNotice(message))
+		(continueDiscord && loopNotice(message)) ||
+		(heartbeatId && message?.id===heartbeatId)
 	).map(message=>message.id));
 	return event=>{
 		const message=messageOf(event);
@@ -144,8 +148,12 @@ async function project(metadata,options,target) {
 	const start=whole.findLast(event=>event.type==='turn/start'&&event.data.turn===turn)?.seq;
 	if (start==null) return null;
 	let liveDiscord=whole.findLast(event=>event.seq>start&&origin(event));
+	// #1：这一轮是心跳（她自己想说话）：只认心跳登记的那则提示，而且是这个频道的。
+	const beat=heartbeatTurns.get(session.id);
+	const heartbeatId=beat?.channelId===target.channelId && (metadata.live??[]).some(message=>message?.id===beat.id) ? beat.id : null;
+	if (heartbeatId && liveDiscord) return null;
 	const loopContinuation=(metadata.live??[]).some(loopNotice);
-	if (!liveDiscord && loopContinuation) {
+	if (!liveDiscord && loopContinuation && !heartbeatId) {
 		// 防重复提示可能另开一轮，只有原 Discord 消息仍属当前请求才续跑。
 		liveDiscord=whole.findLast(event=>{
 			const prior=origin(event);
@@ -156,7 +164,7 @@ async function project(metadata,options,target) {
 	const source=origin(liveDiscord);
 	if (source && (source.discordChannelId!==target.channelId ||
 		!authority.live(target,source.discordMessageId))) return null;
-	const proven=await replay(whole,target,signal,source?.discordMessageId);
+	const proven=await replay(whole,target,signal,source?.discordMessageId,Boolean(heartbeatId));
 	const hints=source && authority.live(target,source.discordMessageId)
 		? await authority.memories(target,signal) : [];
 	const verified=await authority.eligible(target,[...new Set([...proven.map(row=>row.id),...hints.map(row=>row.id)])],signal);
@@ -165,13 +173,23 @@ async function project(metadata,options,target) {
 	const bySeq=new Map(proven.filter(row=>verified.has(row.id)).map(row=>[row.seq,row]));
 	// 回放的旧讯息后面接上她当时在这个频道实际送出的回答（只取文字）：不然一串旧问题看起来都还没回。
 	const replies=new Map();
+	// #1：这次启动以前送出的回答（重启后 sentReplies 是空的）：从原文帐本找她挂了回覆的讯息补上，
+	// 不然重启后回放里的旧问题看起来都还没回（心跳会去重答）。
+	const missing=[...bySeq].filter(([seq,row])=>seq<start && !sentText(target.channelId,row.id)).map(([,row])=>row.id);
+	let archived=new Map();
+	if (missing.length) try { archived=await authority.replies?.(target,missing,signal) ?? new Map(); } catch { archived=new Map(); }
 	for (const [seq,row] of bySeq) {
 		if (seq>=start) continue;
-		const text=sentText(target.channelId,row.id);
+		const text=sentText(target.channelId,row.id) || archived.get(row.id) || '';
 		const shape=text && replyShape(session,whole,seq,start);
 		if (shape) replies.set(seq,{...shape,id:'verified-reply-'+seq,content:[{type:'text',text}]});
 	}
-	const current=authoredInThisTurn(metadata,Boolean(source));
+	const current=authoredInThisTurn(metadata,Boolean(source),heartbeatId);
+	// #1：心跳送出去的话留在对话里：照那一轮的提示讯息在会话里的位置，放她实际送出的那句（只放回放时限内的）。
+	let said;
+	try { said=await authority.said?.(target) ?? []; } catch { said=[]; }
+	const heard=new Map(said.filter(row=>Date.now()-row.at<=REPLAY_MAX_AGE_MS && typeof row.text==='string' && row.text.trim())
+		.map(row=>[row.prompt,row.text.trim()]));
 	const result=system?[system]:[];
 	const guide=source ? await authority.guide(target,source.discordMessageId) : '';
 	if (guide) result.push({id:'verified-tool-guide-'+liveDiscord.seq,role:'user',source:{kind:'runtime-context'},
@@ -195,6 +213,9 @@ async function project(metadata,options,target) {
 			}
 			result.push(retained.message);
 			if (event.seq<start && replies.has(event.seq)) result.push(replies.get(event.seq));
+		} else if (event.seq<start && event.type==='user/message' && heard.has(messageOf(event)?.id)) {
+			const shape=replyShape(session,whole,event.seq,start);
+			if (shape) result.push({...shape,id:'verified-heartbeat-'+event.seq,content:[{type:'text',text:heard.get(messageOf(event).id)}]});
 		} else if (event.seq>start && !origin(event) && current(event)) {
 			const message=derivedWithoutCursor(session,event);
 			if (message) { result.push(message); currentInput=true; }
@@ -221,6 +242,12 @@ export const historyView=Object.freeze({
 		return options;
 	},
 	owns(id) { return authority?.owns(id)===true; },
+	// #1：心跳那一轮开始时登记（会话、提示讯息、频道），结束时拿掉。
+	heartbeat: Object.freeze({
+		begin(session,id,channelId) { if (discordId(channelId) && id) heartbeatTurns.set(session,{id,channelId}); },
+		end(session,id) { if (heartbeatTurns.get(session)?.id===id) heartbeatTurns.delete(session); },
+		active(session) { return heartbeatTurns.get(session)?.id; },
+	}),
 	// 桥接每次成功送出（她的回答、补的那句、画室的那句）都记一笔：哪个频道、回应哪则讯息、送了什么。
 	sent(channel,event,text) {
 		if (!discordId(channel) || !discordId(event) || typeof text!=='string' || !text.trim()) return;

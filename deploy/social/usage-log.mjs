@@ -6,6 +6,7 @@ import { join } from 'node:path';
 
 const KINDS = {
 	chat: '对话',
+	heartbeat: '心跳',
 	compaction: '压缩',
 	judge: '插话判断',
 	notes: '记忆整理',
@@ -33,7 +34,10 @@ function readLines(path) {
 
 // 这次调用是什么：会话里带工具的是对话的一步，不带工具的是压缩；
 // 会话外的看系统提示认出插话判断、记忆整理与风格测试（它把群聊说明接在系统提示后面）。
+// #1：压缩照宿主标的 purpose 认；心跳由 social runtime 另外认出来（heartbeatSessions.owns），
+// 以前心跳单独问模型（有会话、不带工具）会被记成「压缩」。
 export function callKind(options) {
+	if (options?.purpose === 'compaction') return 'compaction';
 	if (options?.sessionId !== undefined)
 		return options.tools?.length ? 'chat' : 'compaction';
 	const system =

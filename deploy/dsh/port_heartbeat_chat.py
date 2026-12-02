@@ -1,0 +1,278 @@
+"""#1 心跳改回对话里开口：从现行 release（…-lock1129b-l74a，提交 74a8fde）做出新 release（VM 上用 root 跑）。
+
+跟 port_leftovers.py 一样，release 有仓库里没有的补丁，所以不能用仓库重建：
+1. 仓库里收了基准的档（sha256 跟现行 release 一字不差，见提交 47e7d44），整个换成这一版：
+   dsh-social-runtime 的 heartbeat-sessions.mjs、heartbeat-chat.mjs、usage-log.mjs；
+   dsh-plugin-discord/lib/history-view.mjs；
+2. 只在 release 才有（或 release 改过）的档，只换这次需要的接点（每个接点都要刚好出现一次）：
+   - dsh-social-runtime/index.mjs：心跳一拍拿 2～3 条同频道素材（heartbeatMaterials，每条过隐私关卡）、
+     心跳那一轮挡掉所有工具、用量记成「心跳」、群聊素材的时限做成设定（heartbeatChatMaxAgeMinutes，预设 360）；
+   - dsh-plugin-discord/lib/index.js：桥接在频道会话里跑心跳那一轮（排在这个频道的对话后面、有人说话就取消）、
+     心跳送出的话记进频道纪录（插话判断看得到）、回放拿得到心跳说过的话与她在帐本里的回答。
+任何一个接点对不上就整个停下，一个档都不写。
+
+用法：
+  python3 port_heartbeat_chat.py stage <旧 release 目录> <新目录> <仓库根目录>
+      只做一份复本（沙盒与重现脚本用，不写 MANIFEST）。
+  python3 port_heartbeat_chat.py release <新 release 名字> <仓库根目录>
+      照 freeze.py 的规矩从 current 做出真正的 release（MANIFEST、唯读），核对只差这几个档。不会切换过去。
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path("/opt/dsh/heartbeat-trust-db2df")
+SOCIAL = "web/node_modules/dsh-social-runtime"
+PLUGIN = "web/node_modules/dsh-plugin-discord/lib"
+
+# 整个换掉的档：现行 release 的要跟收进仓库的基准（提交 47e7d44）一字不差。
+REPLACED = {
+    f"{SOCIAL}/heartbeat-sessions.mjs": ("deploy/social/heartbeat-sessions.mjs",
+                                         "47fd328013a01c2c2843768f7dbcc17076034ebea4dde6434fe85e95abdea21e"),
+    f"{SOCIAL}/heartbeat-chat.mjs": ("deploy/social/heartbeat-chat.mjs",
+                                     "3e0c34f79305fa5708f222ea04a141afb0f7b6fcc499920bbae97080b3edb42e"),
+    f"{SOCIAL}/usage-log.mjs": ("deploy/social/usage-log.mjs",
+                                "f23e7a99b8f873c856c39f7e796d47f1d6d46033168c2d9d55ac950fbbbd06c4"),
+    f"{PLUGIN}/history-view.mjs": ("deploy/dsh/history-view.mjs",
+                                   "3ebf920214b3c252ca4f076542edbb4956601dc0b44a1841364c007e0697e2c9"),
+}
+
+# ---- dsh-social-runtime/index.mjs ----
+SOCIAL_INDEX = [
+    ("\tasync validHeartbeatMaterial(material, target, destination, signal) {\n",
+     "\t// #1：心跳一拍给 2～3 条素材（照原作者）：这个频道答应过还没做完的事（最多 1 条）、群友之间最近说的（最多 2 条）。\n"
+     "\t// 只拿同一个频道的；每条都过统一的隐私关卡（heartbeatAllowed）。公开素材（新闻、兴趣）由心跳插件另外给。\n"
+     "\tasync heartbeatMaterials(target, destination, signal, used, { botId } = {}) {\n"
+     "\t\tconst result = [];\n"
+     "\t\tconst commitment = await this.commitments.heartbeatMaterial(target, destination, this.archive,\n"
+     "\t\t\t(path) => this.discordRest.request('GET', path, undefined, undefined, signal), used);\n"
+     "\t\tif (commitment && this.heartbeatAllowed(commitment, target, destination)) result.push(commitment);\n"
+     "\t\tconst taken = (m) => used(m) || result.some((row) => row.id === m.id);\n"
+     "\t\tconst chat = (await this.heartbeatChat?.select(target, destination, signal, taken, { botId, limit: 2 })) ?? [];\n"
+     "\t\tfor (const material of chat) if (this.heartbeatAllowed(material, target, destination)) result.push(material);\n"
+     "\t\treturn result;\n"
+     "\t}\n\n"
+     "\tasync validHeartbeatMaterial(material, target, destination, signal) {\n"),
+    ("\ttoolGuard(exec) {\n",
+     "\ttoolGuard(exec) {\n"
+     "\t\t// #1：心跳那一轮（她自己想说话，在频道的聊天会话里跑）不能用任何工具：不跑指令、不上网、不送讯息。\n"
+     "\t\tif (this.heartbeatSessions?.inTurn(exec.agent?.session?.id ?? exec.agent?.id))\n"
+     "\t\t\treturn '這一輪是你自己想說話，不能用工具；想說就直接說一兩句，不想說就只回「本輪沉默」。';\n"),
+    ("\t\tconst kind = callKind(options);\n",
+     "\t\t// #1：心跳（频道会话里那一轮、网页会话单独问的那次）记成「心跳」，不再混进「压缩」。\n"
+     "\t\tconst kind = this.heartbeatSessions?.owns(options) ? 'heartbeat' : callKind(options);\n"),
+    ("\t\tconst adapter = new HeartbeatSessions(runtime, redactSecrets, toGroupText);\n",
+     "\t\t// #1：群聊素材的时限（分钟，预设 6 小时，跟聊天回放一致）。\n"
+     "\t\tconst minutes = Number(config.heartbeatChatMaxAgeMinutes);\n"
+     "\t\truntime.heartbeatChatMaxAgeMs = (Number.isFinite(minutes) && minutes > 0 ? minutes : 360) * 60_000;\n"
+     "\t\tconst adapter = new HeartbeatSessions(runtime, redactSecrets, toGroupText, {\n"
+     "\t\t\tmaxAgeMs: runtime.heartbeatChatMaxAgeMs,\n"
+     "\t\t\ttimeZone: process.env.BOT_TIMEZONE || 'Asia/Taipei',\n"
+     "\t\t});\n"),
+    ("\t\truntime.heartbeatChat = new HeartbeatChat(runtime.archive,\n"
+     "\t\t\t(path, signal) => runtime.discordRest.request('GET', path, undefined, undefined, signal));\n",
+     "\t\truntime.heartbeatChat = new HeartbeatChat(runtime.archive,\n"
+     "\t\t\t(path, signal) => runtime.discordRest.request('GET', path, undefined, undefined, signal),\n"
+     "\t\t\t{ maxAgeMs: runtime.heartbeatChatMaxAgeMs });\n"),
+]
+
+# ---- dsh-plugin-discord/lib/index.js ----
+HEARTBEAT_TURN = """\t// #1 心跳：在这个频道的聊天会话里跑一轮（照原作者：素材放进她平常聊天的对话，由她决定说不说）。
+\t// 排在这个频道的对话后面（channelChains），同一时间这个频道只跑一轮；有人说话（signal）就取消心跳自己的那一轮
+\t// （awaitSocialTurn 只取消自己的，别人的回合不碰），群友不用等。只回传她这一轮的文字，送不送由心跳决定。
+\tasync heartbeatTurn(channelId, sessionId, prompt, signal, deadlineMs) {
+\t\tconst run = (this.channelChains.get(channelId) ?? Promise.resolve()).then(async () => {
+\t\t\tif (signal?.aborted) return { status: "yielded" };
+\t\t\tif (this.store.get(channelId) !== sessionId) return { status: "busy" };
+\t\t\tconst agent = await this.acquire(sessionId);
+\t\t\tif (agent.id !== sessionId || agent.status !== "idle" || signal?.aborted) return { status: "busy" };
+\t\t\thistoryView.heartbeat.begin(agent.id, prompt.id, channelId);
+\t\t\ttry {
+\t\t\t\tsocialFollowup(agent, prompt);
+\t\t\t\tconst wait = await awaitSocialTurn(agent, prompt, { signal, deadlineMs });
+\t\t\t\tconst flushable = this.ctx.get("sessions");
+\t\t\t\tif (flushable !== void 0) await socialBounded(flushable.flush(agent.session), AbortSignal.timeout(5e3));
+\t\t\t\tconst events = agent.session.snapshotEvents?.() ?? agent.session.events ?? [];
+\t\t\t\tconst promptSeq = socialPromptSeq(events, prompt);
+\t\t\t\tif (promptSeq === void 0) return { status: wait.status, timedOut: wait.timedOut };
+\t\t\t\tconst reply = extractSocialReply(events, promptSeq);
+\t\t\t\treturn { status: wait.status, timedOut: wait.timedOut, text: reply.text, reasonKind: reply.reasonKind };
+\t\t\t} finally {
+\t\t\t\thistoryView.heartbeat.end(agent.id, prompt.id);
+\t\t\t}
+\t\t});
+\t\tthis.channelChains.set(channelId, run.then(() => void 0, () => void 0));
+\t\treturn await run;
+\t}
+\tasync commandNew(channelId, label) {
+"""
+
+TRANSPORT = """  send: (channelId, text, signal) => rest.createMessage(channelId, text, undefined, signal),
+  // #1 心跳在频道会话里跑一轮：提示讯息照原作者的格式（heartbeat 来源）；送出照一般回答（群聊会换贴图、遮机密），
+  // 送出后记进这个频道的纪录（插话判断看得到她刚说了什么）。
+  message: (text) => bridge.userMessage([{ type: "text", text }],
+    { kind: "heartbeat", plugin: "heartbeat", form: "snapshot", sections: [{ name: "heartbeat", text: "expression" }] }),
+  turn: (target, prompt, signal, deadlineMs) => (target.ownerId ? ownerBridge : bridge)
+    .heartbeatTurn(target.channelId, target.sessionId, prompt, signal, deadlineMs),
+  say: async (target, text, signal) => {
+    if (target.ownerId) {
+      const shown = redactSecrets(text);
+      const sent = await rest.createMessage(target.channelId, shown, undefined, signal);
+      participation.recordReply(target.channelId, shown, sent.id);
+      return sent;
+    }
+    const prepared = await prepareGroupReply(text);
+    let sent;
+    if (prepared.text.trim()) sent = await rest.createMessage(target.channelId, prepared.text, undefined, signal);
+    if (prepared.files.length) try {
+      const withFiles = await rest.createMessageWithFiles(target.channelId, "", prepared.files);
+      sent ??= withFiles;
+    } catch (error) {
+      if (!sent) throw error;
+    }
+    if (sent) participation.recordReply(target.channelId, prepared.text || text, sent.id);
+    return sent;
+  },
+};"""
+
+PROVIDER = """    memories: (target,signal) => scopeAuthority.historyMemories(target,signal,ctx.get('socialHeartbeatSessions')?.runtime),
+    // #1：回放拿得到心跳在这个频道说过的话，与她在原文帐本里的回答（重启后 sent 记录是空的）。只拿这个频道、这个会话的。
+    said: (target) => ctx.get('socialHeartbeatSessions')?.said(target) ?? [],
+    replies: (target,ids) => ctx.get('socialHeartbeatSessions')?.replies(target,ids,botUserId) ?? new Map(),
+"""
+
+PLUGIN_INDEX = [
+    ("\tasync commandNew(channelId, label) {\n", HEARTBEAT_TURN),
+    ("  send: (channelId, text, signal) => rest.createMessage(channelId, text, undefined, signal),\n};", TRANSPORT),
+    ("    memories: (target,signal) => scopeAuthority.historyMemories(target,signal,ctx.get('socialHeartbeatSessions')?.runtime),\n",
+     PROVIDER),
+]
+
+CHANGED = sorted([*REPLACED, f"{SOCIAL}/index.mjs", f"{PLUGIN}/index.js"])
+
+
+class Mismatch(Exception):
+    pass
+
+
+def sha(data):
+    return hashlib.sha256(data.encode("utf-8") if isinstance(data, str) else data).hexdigest()
+
+
+def apply_pairs(text, pairs, name):
+    for old, new in pairs:
+        if text.count(old) != 1:
+            raise Mismatch(f"{name}：接点找不到（或不只一个）：{old[:60]!r}")
+        text = text.replace(old, new)
+    return text
+
+
+def plan(old, repo):
+    """算好每个要写的档（相对 release 根目录 → 内容）。对不上就丢 Mismatch，什么都不写。"""
+    old, repo = Path(old), Path(repo)
+    texts = {}
+    for rel, (source, expected) in REPLACED.items():
+        if sha((old / rel).read_bytes()) != expected:
+            raise Mismatch(f"{rel}：现行 release 的这个档跟收进仓库的基准不一样")
+        texts[rel] = (repo / source).read_text(encoding="utf-8")
+    read = lambda rel: (old / rel).read_text(encoding="utf-8")
+    social = read(f"{SOCIAL}/index.mjs")
+    if "heartbeatMaterials(" in social:
+        raise Mismatch("dsh-social-runtime/index.mjs：已经移植过")
+    texts[f"{SOCIAL}/index.mjs"] = apply_pairs(social, SOCIAL_INDEX, "dsh-social-runtime/index.mjs")
+    plugin = read(f"{PLUGIN}/index.js")
+    if "heartbeatTurn(" in plugin:
+        raise Mismatch("dsh-plugin-discord/lib/index.js：已经移植过")
+    texts[f"{PLUGIN}/index.js"] = apply_pairs(plugin, PLUGIN_INDEX, "dsh-plugin-discord/lib/index.js")
+    return texts
+
+
+def write_texts(new, texts):
+    for rel, text in texts.items():
+        target = Path(new) / rel
+        os.chmod(target.parent, 0o755)
+        if target.exists():
+            os.chmod(target, 0o644)
+            target.unlink()
+        target.write_text(text, encoding="utf-8", newline="\n")
+
+
+def stage(old, new, repo):
+    """在 new（不存在的目录）做一份打好补丁的复本。先全部算好再写，对不上就什么都不写。"""
+    old, new = Path(old), Path(new)
+    if new.exists():
+        raise Mismatch(f"{new} 已经存在")
+    texts = plan(old, repo)
+    shutil.copytree(old, new, symlinks=True)
+    os.chmod(new, 0o755)
+    write_texts(new, texts)
+    return sorted(texts)
+
+
+def release(name, repo):
+    sys.path.insert(0, str(ROOT / "tools"))
+    import freeze
+    if not freeze.re.fullmatch(r"[a-z0-9-]{3,72}", name):
+        raise Mismatch("名字不合 freeze.py 的规矩（小写、数字、-，3～72 字）")
+    current = os.readlink(ROOT / "current")
+    old = ROOT / current
+    new = ROOT / "releases" / name
+    if new.exists():
+        raise Mismatch("新 release 已经存在")
+    old_manifest = json.loads((old / "MANIFEST.json").read_bytes())
+    if freeze.file_manifest(old) != old_manifest:
+        raise Mismatch("现行 release 跟它的 MANIFEST 对不上")
+    tmp = Path(tempfile.mkdtemp(prefix=".stage-", dir=ROOT / "releases"))
+    tmp.rmdir()
+    try:
+        stage(old, tmp, repo)
+        (tmp / "MANIFEST.json").unlink()
+        manifest = freeze.file_manifest(tmp)
+        changed = sorted(k for k in set(manifest) | set(old_manifest) if manifest.get(k) != old_manifest.get(k))
+        if changed != CHANGED:
+            raise Mismatch(f"跟预期的差异不一样：{changed}")
+        (tmp / "MANIFEST.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+        freeze.lock_tree(tmp)
+        tmp.rename(new)
+        freeze.fsync_dir(ROOT / "releases")
+    except BaseException:
+        if tmp.exists():
+            for p in [*tmp.rglob("*"), tmp]:
+                if not p.is_symlink() and p.is_dir():
+                    os.chmod(p, 0o755)
+            shutil.rmtree(tmp)
+        raise
+    if freeze.file_manifest(new) != json.loads((new / "MANIFEST.json").read_bytes()):
+        raise Mismatch("新 release 写完以后跟 MANIFEST 对不上")
+    if freeze.file_manifest(old) != old_manifest:
+        raise Mismatch("现行 release 被动到了")
+    print("新 release 做好了：", name, "（从", current, "）")
+    for c in changed:
+        print("  ", c, manifest[c]["sha256"][:16])
+    print("MANIFEST sha256", freeze.digest(new / "MANIFEST.json"))
+
+
+def main(argv):
+    args = list(argv)
+    try:
+        if args[:1] == ["stage"] and len(args) == 4:
+            for rel in stage(args[1], args[2], args[3]):
+                print("改了", rel)
+        elif args[:1] == ["release"] and len(args) == 3:
+            release(args[1], args[2])
+        else:
+            print(__doc__)
+            return 2
+    except Mismatch as error:
+        print("停下（没有写任何档）：", error)
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

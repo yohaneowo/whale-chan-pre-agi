@@ -1,63 +1,192 @@
 import { createHash } from 'node:crypto';
 
 const DISCORD_ID = /^\d{16,22}$/;
-const DAY = 86_400_000;
+const HOUR = 3_600_000;
 const digest = (s) => createHash('sha256').update(s).digest('hex');
+const at = (row) => Date.parse(row?.t ?? '');
+
+// 心跳拿群聊当素材的时限（#1）：超过这么久的讯息不算「眼前的对话」，不拿来接（跟聊天回放的 6 小时一致）。
+// 做成设定：social-runtime 的 heartbeatChatMaxAgeMinutes。
+export const CHAT_MAX_AGE_MS = 6 * HOUR;
 
 // 直接採用既有帳本。除素材占用的雜湊外，心跳不保留第二份聊天內容。
+// #1：素材只拿「她上次在这个频道说话之后、群友之间说的、没在叫她的」讯息：
+// 在叫她的（@ 她、回覆她）一般聊天已经回答过；她说话之前的，她已经接过话了；太旧的不算眼前的对话。
+// 私讯里拥有者的每一句都是在跟她说话（一般聊天已经回过），所以私讯不拿聊天素材。
 export class HeartbeatChat {
-	constructor(archive, request) {
+	constructor(
+		archive,
+		request,
+		{ maxAgeMs = CHAT_MAX_AGE_MS, now = () => Date.now() } = {},
+	) {
 		this.archive = archive;
 		this.request = request;
+		this.maxAgeMs = maxAgeMs;
+		this.now = now;
 	}
 
 	sameScope(row, target, destination) {
-		return Boolean(!row.bot && DISCORD_ID.test(row.id) && DISCORD_ID.test(row.author_id ?? '') &&
-			row.channel_id === target.channelId && row.guild_id === destination.guildId &&
-			(target.ownerId ? row.scope === 'dm' && row.author_id === target.ownerId : row.scope === 'group'));
+		return Boolean(
+			!row.bot &&
+			DISCORD_ID.test(row.id) &&
+			DISCORD_ID.test(row.author_id ?? '') &&
+			row.channel_id === target.channelId &&
+			row.guild_id === destination.guildId &&
+			(target.ownerId
+				? row.scope === 'dm' && row.author_id === target.ownerId
+				: row.scope === 'group'),
+		);
 	}
 
 	text(content) {
-		return this.archive.redact(content).replace(/<a?:\w+:\d+>|<[@#][!&]?\d+>|https?:\/\/\S+/gi, ' ')
-			.replace(/\s+/gu, ' ').trim().slice(0, 160);
+		return this.archive
+			.redact(content)
+			.replace(/<a?:\w+:\d+>|<[@#][!&]?\d+>|https?:\/\/\S+/gi, ' ')
+			.replace(/\s+/gu, ' ')
+			.trim()
+			.slice(0, 160);
+	}
+
+	// 在叫她：内文 @ 她，或用 Discord 回覆她说过的话。
+	addressed(row, botId, mine) {
+		const content = String(row.content ?? '');
+		return Boolean(
+			(botId &&
+				(content.includes(`<@${botId}>`) ||
+					content.includes(`<@!${botId}>`))) ||
+			(row.reply_to && mine.has(row.reply_to)),
+		);
 	}
 
 	async check(row, target, destination, signal) {
 		const id = row.sourceId ?? row.id;
 		const path = '/channels/' + target.channelId + '/messages/' + id;
-		const deleted = () => this.archive.deletedMessageIds([{
-			id, channelId: target.channelId, guildId: destination.guildId,
-		}]).size > 0;
+		const deleted = () =>
+			this.archive.deletedMessageIds([
+				{
+					id,
+					channelId: target.channelId,
+					guildId: destination.guildId,
+				},
+			]).size > 0;
 		if (!DISCORD_ID.test(id) || deleted()) return null;
 		let message;
-		try { message = await this.request(path, signal); } catch { return null; }
-		if (deleted() || message?.id !== id || message.channel_id !== target.channelId ||
-			(message.guild_id != null && message.guild_id !== destination.guildId) || message.author?.bot ||
+		try {
+			message = await this.request(path, signal);
+		} catch {
+			return null;
+		}
+		if (
+			deleted() ||
+			message?.id !== id ||
+			message.channel_id !== target.channelId ||
+			(message.guild_id != null && message.guild_id !== destination.guildId) ||
+			message.author?.bot ||
 			message.author?.id !== (row.authorId ?? row.author_id) ||
 			(target.ownerId && message.author.id !== target.ownerId) ||
-			typeof message.content !== 'string') return null;
+			typeof message.content !== 'string'
+		)
+			return null;
 		const text = this.text(message.content);
 		// REST 和 Gateway 仍不同步時，不能用被編輯前的素材。
 		const expected = row.hash ?? digest(this.text(row.content));
-		if (text.length < 12 || !/[\p{L}]/u.test(text) || text.startsWith('/') || digest(text) !== expected) return null;
+		if (
+			text.length < 12 ||
+			!/[\p{L}]/u.test(text) ||
+			text.startsWith('/') ||
+			digest(text) !== expected
+		)
+			return null;
+		const sent = Date.parse(message.timestamp ?? '') || row.at || at(row);
+		// 送出前再核对一次：这则还在时限内。
+		if (!Number.isFinite(sent) || this.now() - sent > this.maxAgeMs)
+			return null;
 		if (row.sourceId) {
-			const current = this.archive.load({ since: Date.now() - 3 * DAY })
-				.find((entry) => entry.id === id && this.sameScope(entry, target, destination));
-			if (!current || typeof current.content !== 'string' || digest(this.text(current.content)) !== expected) return null;
+			const current = this.archive
+				.load({ since: this.now() - this.maxAgeMs })
+				.find(
+					(entry) =>
+						entry.id === id && this.sameScope(entry, target, destination),
+				);
+			if (
+				!current ||
+				typeof current.content !== 'string' ||
+				digest(this.text(current.content)) !== expected
+			)
+				return null;
 		}
-		return { kind: 'chat', id: 'chat:' + id, sourceId: id, authorId: message.author.id, hash: expected, text };
+		return {
+			kind: 'chat',
+			id: 'chat:' + id,
+			sourceId: id,
+			authorId: message.author.id,
+			name: String(
+				message.author.global_name ||
+					message.author.username ||
+					row.author ||
+					'',
+			)
+				.replace(/[\r\n［］[\]：:「」]/gu, '')
+				.slice(0, 40),
+			at: sent,
+			hash: expected,
+			text,
+		};
 	}
 
-	async select(target, destination, signal, used) {
-		const rows = this.archive.load({ since: Date.now() - 3 * DAY });
-		// 會話身分來自橋接，內容只作素材，無權決定下一跳的目的地。
-		const candidates = rows.filter((row) => this.sameScope(row, target, destination) &&
-			typeof row.content === 'string' && this.text(row.content).length >= 12 && !used({ id: 'chat:' + row.id }));
-		for (const row of candidates.reverse().slice(0, 3)) {
-			if (signal.aborted) return null;
-			const material = await this.check(row, target, destination, signal);
-			if (material) return material;
+	// 挑最多 limit 则（新的先）。botId 是她自己的 Discord ID（判断哪些是她说的、哪些在叫她）。
+	async select(target, destination, signal, used, { botId, limit = 2 } = {}) {
+		if (target.ownerId || !DISCORD_ID.test(botId ?? '')) return [];
+		const now = this.now();
+		const rows = this.archive.load({ since: now - this.maxAgeMs });
+		const latest = new Map();
+		let lastMine = -Infinity;
+		const mine = new Set();
+		for (const row of rows) {
+			if (row.channel_id !== target.channelId || !DISCORD_ID.test(row.id ?? ''))
+				continue;
+			if (row.kind === 'delete') {
+				latest.delete(row.id);
+				continue;
+			}
+			if (row.bot && row.author_id === botId) {
+				mine.add(row.id);
+				if (row.kind !== 'edit') lastMine = Math.max(lastMine, at(row));
+				continue;
+			}
+			// 编辑过的讯息照最新的内容，时间照原讯息。
+			const first = latest.get(row.id);
+			latest.set(row.id, first ? { ...row, t: first.t } : row);
 		}
-		return null;
+		// 她回覆过的讯息（她的讯息挂了回覆）也不拿。
+		const answered = new Set(
+			rows
+				.filter((row) => row.bot && row.author_id === botId && row.reply_to)
+				.map((row) => row.reply_to),
+		);
+		const candidates = [...latest.values()].filter(
+			(row) =>
+				this.sameScope(row, target, destination) &&
+				typeof row.content === 'string' &&
+				at(row) > lastMine &&
+				now - at(row) <= this.maxAgeMs &&
+				!this.addressed(row, botId, mine) &&
+				!answered.has(row.id) &&
+				this.text(row.content).length >= 12 &&
+				!used({ id: 'chat:' + row.id }),
+		);
+		candidates.sort((a, b) => at(b) - at(a));
+		const picked = [];
+		for (const row of candidates.slice(0, limit + 2)) {
+			if (signal.aborted || picked.length >= limit) break;
+			const material = await this.check(
+				{ ...row, at: at(row) },
+				target,
+				destination,
+				signal,
+			);
+			if (material) picked.push(material);
+		}
+		return picked;
 	}
 }
