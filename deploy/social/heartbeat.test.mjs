@@ -71,6 +71,9 @@ const restOf = (rows) => async (path) => {
 		author: { id: found.author_id, bot: found.bot, username: found.author },
 		content: found.content,
 		timestamp: found.t,
+		...(found.referenced
+			? { referenced_message: { author: { id: found.referenced } } }
+			: {}),
 	};
 };
 
@@ -128,6 +131,26 @@ test('#1 叫她的名字与「魚」跟 dsh-plugin-discord 的规则一字不差
 		'吃魚肉',
 	])
 		assert.equal(FISH_CALL.test(text), policy.calledAsFish(text), text);
+});
+
+test('#1 群聊素材：回覆她很久以前（时限以外）说的话，照 Discord 回的被回覆者也认得是在叫她', async () => {
+	const rows = [
+		row(NOW - 20 * 60_000, ALICE, '你七個小時前說的那個我後來去試了', {
+			reply_to: '1099999999999999999',
+			referenced: BOT,
+		}),
+		row(NOW - 10 * 60_000, BOB, '今天晚餐想吃紅燒肉配白飯好了'),
+	];
+	const chat = new HeartbeatChat(archiveOf(rows), restOf(rows), {
+		now: () => NOW,
+	});
+	const picked = await chat.select(target, destination, signal, () => false, {
+		botId: BOT,
+	});
+	assert.deepEqual(
+		picked.map((m) => m.text),
+		['今天晚餐想吃紅燒肉配白飯好了'],
+	);
 });
 
 test('#1 群聊素材：回覆她的讯息、她回覆过的讯息都不拿', async () => {
@@ -484,6 +507,35 @@ test('#1 一拍：没有素材就不跑那一轮（省 token）；门槛没过�
 	}
 });
 
+test('#1 一拍：Discord 没真的收到就不记进对话；记的是实际送出的字（贴图标记换掉后的）', async () => {
+	const lost = setup({ said: undefined });
+	lost.adapter.transport.say = async () => undefined;
+	try {
+		assert.equal(await lost.adapter.drainBeat(lost.options), 'failed');
+		assert.deepEqual(lost.adapter.said(target), []);
+		assert.equal(lost.calls.reports.length, 0);
+	} finally {
+		lost.cleanup();
+	}
+	const shown = setup({
+		said: { id: '1100000000000009999', shown: '水母燈光秀聽起來好漂亮' },
+		turn: () => ({
+			status: 'answered',
+			text: '水母燈光秀聽起來好漂亮 [sticker:開心]',
+			reasonKind: 'completed',
+		}),
+	});
+	try {
+		assert.equal(await shown.adapter.drainBeat(shown.options), 'discord-sent');
+		assert.deepEqual(
+			shown.adapter.said(target).map((row) => [row.sent, row.text]),
+			[['1100000000000009999', '水母燈光秀聽起來好漂亮']],
+		);
+	} finally {
+		shown.cleanup();
+	}
+});
+
 test('#1 一拍：她的话带连结或 @ 人就不送', async () => {
 	const { adapter, calls, options, cleanup } = setup({
 		turn: () => ({
@@ -553,6 +605,37 @@ test('#1 她在帐本里的回答（重启后回放用）：只拿这个频道�
 		assert.deepEqual(
 			[...adapter.replies(target, [asked.id], BOT)],
 			[[asked.id, '企鵝！']],
+		);
+	} finally {
+		cleanup();
+	}
+});
+
+test('#1 她在帐本里的回答：一般回答不挂回覆（群聊、私讯）也算——那则之后、下一则群友讯息之前她说的；心跳说的不算', () => {
+	const { adapter, cleanup } = setup();
+	try {
+		const asked = row(NOW - HOUR, ALICE, `<@${BOT}> 你最喜歡哪種海鳥？`);
+		const answer = row(NOW - HOUR + 60_000, BOT, '信天翁吧', { n: 1 });
+		const more = row(NOW - HOUR + 70_000, BOT, '飛好幾天不落地', { n: 2 });
+		const other = row(NOW - HOUR + 120_000, BOB, '我比較喜歡企鵝欸大家覺得呢', {
+			n: 3,
+		});
+		const toBob = row(NOW - HOUR + 180_000, BOT, '企鵝也可愛', { n: 4 });
+		const beat = row(NOW - HOUR + 240_000, BOT, '北極燕鷗一年飛九萬公里', {
+			n: 5,
+		});
+		const rows = [asked, answer, more, other, toBob, beat];
+		adapter.runtime.archive = {
+			load: ({ since } = {}) =>
+				rows.filter((entry) => !since || Date.parse(entry.t) >= since),
+		};
+		adapter.recordSaid(target, 'hb-1', beat.id, beat.content);
+		assert.deepEqual(
+			[...adapter.replies(target, [asked.id, other.id], BOT)],
+			[
+				[asked.id, '信天翁吧\n飛好幾天不落地'],
+				[other.id, '企鵝也可愛'],
+			],
 		);
 	} finally {
 		cleanup();

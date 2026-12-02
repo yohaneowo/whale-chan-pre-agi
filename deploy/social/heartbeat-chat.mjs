@@ -76,7 +76,7 @@ export class HeartbeatChat {
 		);
 	}
 
-	async check(row, target, destination, signal) {
+	async check(row, target, destination, signal, botId) {
 		const id = row.sourceId ?? row.id;
 		const path = '/channels/' + target.channelId + '/messages/' + id;
 		const deleted = () =>
@@ -102,7 +102,9 @@ export class HeartbeatChat {
 			message.author?.bot ||
 			message.author?.id !== (row.authorId ?? row.author_id) ||
 			(target.ownerId && message.author.id !== target.ownerId) ||
-			typeof message.content !== 'string'
+			typeof message.content !== 'string' ||
+			// 回覆她的（就算她那则早于时限、不在帐本这段里）：照 Discord 回的被回覆者认（Codex 第 1 轮）。
+			(botId && message.referenced_message?.author?.id === botId)
 		)
 			return null;
 		const text = this.text(message.content);
@@ -202,6 +204,7 @@ export class HeartbeatChat {
 				target,
 				destination,
 				signal,
+				botId,
 			);
 			if (material) picked.push(material);
 		}

@@ -65,7 +65,8 @@ SOCIAL_INDEX = [
      "\t\t\treturn '這一輪是你自己想說話，不能用工具；想說就直接說一兩句，不想說就只回「本輪沉默」。';\n"),
     ("\t\tconst kind = callKind(options);\n",
      "\t\t// #1：心跳（频道会话里那一轮、网页会话单独问的那次）记成「心跳」，不再混进「压缩」。\n"
-     "\t\tconst kind = this.heartbeatSessions?.owns(options) ? 'heartbeat' : callKind(options);\n"),
+     "\t\t// 心跳那一轮里宿主自己做的压缩（purpose: 'compaction'）还是记成压缩（Codex 第 1 轮）。\n"
+     "\t\tconst kind = options?.purpose !== 'compaction' && this.heartbeatSessions?.owns(options) ? 'heartbeat' : callKind(options);\n"),
     ("\t\tconst adapter = new HeartbeatSessions(runtime, redactSecrets, toGroupText);\n",
      "\t\t// #1：群聊素材的时限（分钟，预设 6 小时，跟聊天回放一致）。\n"
      "\t\tconst minutes = Number(config.heartbeatChatMaxAgeMinutes);\n"
@@ -89,12 +90,21 @@ HEARTBEAT_TURN = """\t// #1 心跳：在这个频道的聊天会话里跑一轮�
 \t\tconst run = (this.channelChains.get(channelId) ?? Promise.resolve()).then(async () => {
 \t\t\tif (signal?.aborted) return { status: "yielded" };
 \t\t\tif (this.store.get(channelId) !== sessionId) return { status: "busy" };
-\t\t\tconst agent = await this.acquire(sessionId);
-\t\t\tif (agent.id !== sessionId || agent.status !== "idle" || signal?.aborted) return { status: "busy" };
+\t\t\t// 有人说话就不等会话载入（Codex 第 1 轮）。
+\t\t\tconst agent = await socialBounded(this.acquire(sessionId), signal);
+\t\t\tif (signal?.aborted) return { status: "yielded" };
+\t\t\tif (agent?.id !== sessionId || agent.status !== "idle") return { status: "busy" };
 \t\t\thistoryView.heartbeat.begin(agent.id, prompt.id, channelId);
 \t\t\ttry {
 \t\t\t\tsocialFollowup(agent, prompt);
-\t\t\t\tconst wait = await awaitSocialTurn(agent, prompt, { signal, deadlineMs });
+\t\t\t\tlet wait = await awaitSocialTurn(agent, prompt, { signal, deadlineMs });
+\t\t\t\t// 中止的那一刻这则刚被宿主领走、还没记进会话（取消不到）：等它进来再取消，最多 2 秒（Codex 第 1 轮）。
+\t\t\t\tfor (let i = 0; signal?.aborted && wait.status === "deadline-not-entered" && agent.status !== "idle" && i < 20; i++) {
+\t\t\t\t\tawait new Promise((resolve) => setTimeout(resolve, 100));
+\t\t\t\t\twait = await awaitSocialTurn(agent, prompt, { signal, deadlineMs, poll: 0 });
+\t\t\t\t}
+\t\t\t\t// 让位：不用她这一轮的文字，也不在队伍里等落盘，群友的讯息马上轮到。
+\t\t\t\tif (signal?.aborted) return { status: "yielded" };
 \t\t\t\tconst flushable = this.ctx.get("sessions");
 \t\t\t\tif (flushable !== void 0) await socialBounded(flushable.flush(agent.session), AbortSignal.timeout(5e3));
 \t\t\t\tconst events = agent.session.snapshotEvents?.() ?? agent.session.events ?? [];
@@ -124,19 +134,22 @@ TRANSPORT = """  send: (channelId, text, signal) => rest.createMessage(channelId
       const shown = redactSecrets(text);
       const sent = await rest.createMessage(target.channelId, shown, undefined, signal);
       participation.recordReply(target.channelId, shown, sent.id);
-      return sent;
+      return sent && { ...sent, shown };
     }
     const prepared = await prepareGroupReply(text);
+    // 准备贴图的时候有人说话：不送（Codex 第 1 轮）。
+    if (signal?.aborted) return undefined;
     let sent;
     if (prepared.text.trim()) sent = await rest.createMessage(target.channelId, prepared.text, undefined, signal);
-    if (prepared.files.length) try {
+    if (prepared.files.length && !signal?.aborted) try {
       const withFiles = await rest.createMessageWithFiles(target.channelId, "", prepared.files);
       sent ??= withFiles;
     } catch (error) {
       if (!sent) throw error;
     }
     if (sent) participation.recordReply(target.channelId, prepared.text || text, sent.id);
-    return sent;
+    // 回传实际送出的字（换掉贴图标记后的），回放只放这个（Codex 第 1 轮）。
+    return sent && { ...sent, shown: prepared.text.trim() || text };
   },
 };"""
 

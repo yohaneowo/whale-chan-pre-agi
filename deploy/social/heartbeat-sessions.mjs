@@ -494,34 +494,39 @@ export class HeartbeatSessions {
 	}
 
 	// 她在这个频道回覆过哪些讯息、回了什么（原文帐本：她的讯息挂着回覆）。聊天回放在重启后用这个接上她当时的回答。
+	// 她当时的回答（重启后 history-view 记的已送出回答是空的，从原文帐本补）：
+	// 挂了回覆的，照回覆的那则；一般群聊、私讯的回答不挂回覆（Codex 第 1 轮），就取那则之后、
+	// 下一则群友讯息之前她说的话（心跳说的话另外放，不算）。只看这个频道。
 	replies(target, ids, botId) {
 		const wanted = new Set(ids);
 		const result = new Map();
 		if (!wanted.size || !DISCORD_ID.test(botId ?? '') || !this.runtime.archive)
 			return result;
-		const deleted = new Set();
-		const rows = this.runtime.archive.load({
-			since: Date.now() - SAID_KEEP_MS,
-		});
-		for (const row of rows)
-			if (row.kind === 'delete' && row.channel_id === target.channelId)
-				deleted.add(row.id);
+		const rows = this.runtime.archive
+			.load({ since: Date.now() - SAID_KEEP_MS })
+			.filter((row) => row.channel_id === target.channelId);
+		const deleted = new Set(
+			rows.filter((row) => row.kind === 'delete').map((row) => row.id),
+		);
+		const heartbeat = new Set(
+			this.said(target)
+				.map((row) => row.sent)
+				.filter(Boolean),
+		);
+		const add = (id, text) =>
+			result.set(id, [...(result.get(id) ?? []), text].slice(-6));
+		let open;
 		for (const row of rows) {
-			if (
-				row.kind !== 'message' ||
-				!row.bot ||
-				row.author_id !== botId ||
-				row.channel_id !== target.channelId ||
-				!wanted.has(row.reply_to) ||
-				deleted.has(row.id) ||
-				typeof row.content !== 'string' ||
-				!row.content.trim()
-			)
+			if (row.kind !== 'message' || deleted.has(row.id)) continue;
+			if (!row.bot) {
+				open = wanted.has(row.id) ? row.id : undefined;
 				continue;
-			result.set(
-				row.reply_to,
-				[...(result.get(row.reply_to) ?? []), row.content.trim()].slice(-6),
-			);
+			}
+			const text = typeof row.content === 'string' ? row.content.trim() : '';
+			if (row.author_id !== botId || !text || heartbeat.has(row.id)) continue;
+			if (row.reply_to) {
+				if (wanted.has(row.reply_to)) add(row.reply_to, text);
+			} else if (open) add(open, text);
 		}
 		return new Map(
 			[...result].map(([id, texts]) => [id, texts.join('\n').slice(0, 1000)]),
@@ -919,8 +924,14 @@ export class HeartbeatSessions {
 		claimAll();
 		if (!stable() || !reserve()) return 'gated';
 		const sent = await transport.say(target, said, checked);
+		// 没真的送出去（贴图全被拿掉、准备时被取消）：不记进对话、不报帐（Codex 第 1 轮）。
+		if (!DISCORD_ID.test(String(sent?.id ?? ''))) return 'failed';
+		const shown =
+			typeof sent.shown === 'string' && sent.shown.trim()
+				? sent.shown.trim()
+				: said;
 		try {
-			this.recordSaid(target, prompt.id, sent?.id, said);
+			this.recordSaid(target, prompt.id, sent.id, shown);
 		} catch {
 			/* 记不下来只影响之后的回放。 */
 		}
