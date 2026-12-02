@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { HeartbeatChat } from './heartbeat-chat.mjs';
+import { CALL_NAMES, FISH_CALL, HeartbeatChat } from './heartbeat-chat.mjs';
 import {
 	HeartbeatSessions,
 	buildHeartbeatPrompt,
@@ -94,6 +94,40 @@ test('#1 群聊素材：在叫她的（@ 她）不拿——海鸟题那种（一
 		await chat.select(target, destination, signal, () => false, { botId: BOT }),
 		[],
 	);
+});
+
+test('#1 群聊素材：叫她名字、叫她「魚」的也不拿（跟一般聊天认定「叫你」的规则一样）；只是提到鱼的照拿', async () => {
+	const rows = [
+		row(NOW - 50 * 60_000, ALICE, '鯨魚娘你覺得今天的晚霞好看嗎'),
+		row(NOW - 40 * 60_000, BOB, '魚 你最喜歡哪種海鳥呢呢呢'),
+		row(NOW - 30 * 60_000, ALICE, '今天晚餐想吃紅燒魚肉配白飯'),
+	];
+	const chat = new HeartbeatChat(archiveOf(rows), restOf(rows), {
+		now: () => NOW,
+	});
+	const picked = await chat.select(target, destination, signal, () => false, {
+		botId: BOT,
+	});
+	assert.deepEqual(
+		picked.map((m) => m.text),
+		['今天晚餐想吃紅燒魚肉配白飯'],
+	);
+});
+
+test('#1 叫她的名字与「魚」跟 dsh-plugin-discord 的规则一字不差', async () => {
+	const policy = await import('../dsh/discord-policy.mjs');
+	assert.deepEqual(CALL_NAMES, policy.defaultNames);
+	for (const text of [
+		'魚',
+		'魚 在嗎',
+		'欸魚',
+		'好啦 魚',
+		'養魚',
+		'這條魚',
+		'魚缸',
+		'吃魚肉',
+	])
+		assert.equal(FISH_CALL.test(text), policy.calledAsFish(text), text);
 });
 
 test('#1 群聊素材：回覆她的讯息、她回覆过的讯息都不拿', async () => {

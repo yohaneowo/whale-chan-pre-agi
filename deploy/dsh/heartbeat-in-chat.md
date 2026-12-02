@@ -36,7 +36,7 @@
 4. 她这一轮的回答：「本輪沉默」就不说；要说就照平常群聊的过滤（贴图、机密遮蔽）送出，记进频道纪录（插话判断看得到）与 `heartbeat-said.jsonl`（之后的聊天回放看得到）。
 5. 每条素材只给一次（说不说都算给过）。
 
-**群聊素材的规则**（`heartbeat-chat.mjs`）：只取她在这个频道最后一次说话**之后**、6 小时以内（设定 `heartbeatChatMaxAgeMinutes`，预设 360）群友说的话；排除叫她的（`<@她>` 或回覆她的讯息）、她已经回覆过的、太短的（少于 12 字）、被删的（改过的取最新内容）、已经给过的。不靠关键字判断话题；话题值不值得接，交给她在对话里自己判断（她看得到前后文，也可以都不用）。
+**群聊素材的规则**（`heartbeat-chat.mjs`）：只取她在这个频道最后一次说话**之后**、6 小时以内（设定 `heartbeatChatMaxAgeMinutes`，预设 360）群友说的话；排除叫她的（`<@她>`、叫她名字或「魚」——跟一般聊天认定「叫你」的规则一样——或回覆她的讯息）、她已经回覆过的、太短的（少于 12 字）、被删的（改过的取最新内容）、已经给过的。不靠关键字判断话题；话题值不值得接，交给她在对话里自己判断（她看得到前后文，也可以都不用）。
 
 ## 已知风险怎么处理
 
@@ -53,7 +53,7 @@
 
 - 以前的心跳：约每天 17 次呼叫，每次约 245 个输入 token、320 个输出（被记成「压缩」，见下面）。
 - 这一版每次心跳等于一轮聊天：近 7 天群聊每次约 1,400 个新输入 token、23,700 个快取命中、390 个输出；心跳的提示再多约 400 个新输入。
-- 每天多出约 **40 万个输入 token（大多是快取命中）**、约 3 万个新输入、约 7 千个输出。照 `docs/deepseek-notes.md` 的 Flash 高峰价（保守算全天高峰）：每天约 US$0.02（以前约 US$0.008），**每月多约 US$0.4**。快取是尽力提供、不保证命中；最坏情况全部没命中，每天约 US$0.14、每月约 US$4。
+- 每天多出约 **40 万个输入 token（大多是快取命中）**、约 3 万个新输入、约 7 千个输出。正式版走 opencode-go 路线的 `deepseek-v4.1-flash`，额度怎么算要看那条路线的方案；这里拿 `docs/deepseek-notes.md` 的 DeepSeek 官方 Flash 高峰价当参考（保守算全天高峰）：每天约 US$0.02（以前约 US$0.008），**每月多约 US$0.4**。快取是尽力提供、不保证命中；最坏情况全部没命中，每天约 US$0.14、每月约 US$4。
 - 省用量的做法：
   - 跟聊天用同一个会话、同一份人设与工具清单，前缀一样，能吃到聊天留下的快取；
   - 没有素材就不呼叫模型；
@@ -75,3 +75,8 @@
 - `deploy/social/heartbeat-sessions.mjs`、`heartbeat-chat.mjs`、`usage-log.mjs`、`deploy/dsh/history-view.mjs`：整个换掉（基准见提交 47e7d44）。
 - `deploy/dsh/port_heartbeat_chat.py`：在 release 的 `dsh-social-runtime/index.mjs` 与 `dsh-plugin-discord/lib/index.js` 换接点、做新 release。
 - 测试：`deploy/social/heartbeat.test.mjs`、`deploy/dsh/history-view.test.mjs`、`deploy/dsh/test_port_heartbeat_chat.py`。
+
+## 评测
+
+- **旧案例重放**（`heartbeat-cases.mjs`，VM 上用 root 读正式帐本，只印数字）：调查里那 11 次拿群聊旧讯息当素材的心跳，换成这一版的规则，**11 次都不会再挑到那句**（7 次超过 6 小时、9 次她之后已经在同频道说过话）。
+- **真模型沙盒**（`heartbeat-sandbox.sh` ＋ `heartbeat-sandbox-probe.mjs`，用新 release 的真程式跑真模型，Discord 是假的）：问喜好→心跳（含最坏情况：素材就是那个问题）、心跳那一轮引她用工具、心跳在跑时有人叫她、心跳说完有人接话。

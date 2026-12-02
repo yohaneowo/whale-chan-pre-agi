@@ -9,6 +9,21 @@ const at = (row) => Date.parse(row?.t ?? '');
 // 做成设定：social-runtime 的 heartbeatChatMaxAgeMinutes。
 export const CHAT_MAX_AGE_MS = 6 * HOUR;
 
+// 叫她的名字与「魚」：跟 dsh-plugin-discord 的 discord-policy.mjs（defaultNames、fishCall）一致
+// （那个套件不开放子路径，所以抄一份；测试核对两边一样）。
+export const CALL_NAMES = [
+	'鲸鱼娘',
+	'鯨魚娘',
+	'大肥鱼',
+	'大肥魚',
+	'小鲸鱼',
+	'小鯨魚',
+	'小肥鱼',
+	'小肥魚',
+];
+export const FISH_CALL =
+	/^(?:@|oi|ok|hey|喂|欸|誒)?\s*[魚鱼](?![缸肉片丸竿塘苗排湯汤池類类香翅餌饵干乾生板卵鱗鳞油露])|(?:^|[\s,，、。.!！?？~～…]|[嘛吧啊呢啦喔哦欸呀耶咧捏])[魚鱼]+(?:[\s,，、。.!！?？~～…]|$)/iu;
+
 // 直接採用既有帳本。除素材占用的雜湊外，心跳不保留第二份聊天內容。
 // #1：素材只拿「她上次在这个频道说话之后、群友之间说的、没在叫她的」讯息：
 // 在叫她的（@ 她、回覆她）一般聊天已经回答过；她说话之前的，她已经接过话了；太旧的不算眼前的对话。
@@ -47,13 +62,16 @@ export class HeartbeatChat {
 			.slice(0, 160);
 	}
 
-	// 在叫她：内文 @ 她，或用 Discord 回覆她说过的话。
+	// 在叫她：内文 @ 她、叫她的名字或「魚」（跟一般聊天认定「叫你」的规则一样），或用 Discord 回覆她说过的话。
 	addressed(row, botId, mine) {
-		const content = String(row.content ?? '');
+		const content = String(row.content ?? '').trim();
+		const lower = content.toLocaleLowerCase();
 		return Boolean(
 			(botId &&
 				(content.includes(`<@${botId}>`) ||
 					content.includes(`<@!${botId}>`))) ||
+			CALL_NAMES.some((name) => lower.includes(name)) ||
+			FISH_CALL.test(content) ||
 			(row.reply_to && mine.has(row.reply_to)),
 		);
 	}
