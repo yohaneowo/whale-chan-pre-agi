@@ -255,6 +255,8 @@ export const historyView=Object.freeze({
 		const rows=sentReplies.get(key)??[];
 		sentReplies.delete(key);
 		sentReplies.set(key,[...rows,text.trim().slice(0,1000)].slice(-6));
+		// #1：也记到磁碟（重启后 sentReplies 是空的；回放与心跳要知道她当时回了哪则、回了什么）。
+		try { authority?.remember?.(channel,event,text.trim().slice(0,1000)); } catch { /* 记不下来只影响重启后的回放。 */ }
 		if (sentReplies.size>2048) sentReplies.delete(sentReplies.keys().next().value);
 	},
 	note(session,event,notes) { attachments.set(session,{event,notes}); },

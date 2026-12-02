@@ -166,6 +166,7 @@ export class HeartbeatSessions {
 		this.claims = join(runtime.root, 'heartbeat-session-claims');
 		this.rotation = join(this.claims, 'rotation.json');
 		this.saidFile = join(runtime.root, 'heartbeat-said.jsonl');
+		this.repliesFile = join(runtime.root, 'sent-replies.jsonl');
 		mkdirSync(this.claims, { mode: 0o700, recursive: true });
 		syncDir(runtime.root);
 	}
@@ -460,20 +461,25 @@ export class HeartbeatSessions {
 	}
 
 	recordSaid(target, prompt, sent, text, now = Date.now()) {
-		const row = {
-			t: new Date(now).toISOString(),
-			channel: target.channelId,
-			session: target.sessionId,
-			prompt,
-			sent,
-			text: String(text).slice(0, 1000),
-		};
-		appendFileSync(this.saidFile, JSON.stringify(row) + '\n', { mode: 0o600 });
-		// 太旧的定期清掉。
+		this.append(
+			this.saidFile,
+			{
+				t: new Date(now).toISOString(),
+				channel: target.channelId,
+				session: target.sessionId,
+				prompt,
+				sent,
+				text: String(text).slice(0, 1000),
+			},
+			now,
+		);
+	}
+
+	// 追加一行；太旧的（超过 3 天）定期清掉。
+	append(file, row, now) {
+		appendFileSync(file, JSON.stringify(row) + '\n', { mode: 0o600 });
 		try {
-			const lines = readFileSync(this.saidFile, 'utf8')
-				.split('\n')
-				.filter(Boolean);
+			const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean);
 			if (lines.length > 400) {
 				const kept = lines.filter((line) => {
 					try {
@@ -482,51 +488,86 @@ export class HeartbeatSessions {
 						return false;
 					}
 				});
-				const temporary = this.saidFile + '.tmp';
+				const temporary = file + '.tmp';
 				writeFileSync(temporary, kept.join('\n') + (kept.length ? '\n' : ''), {
 					mode: 0o600,
 				});
-				renameSync(temporary, this.saidFile);
+				renameSync(temporary, file);
 			}
 		} catch {
 			/* 清不掉下次再清。 */
 		}
 	}
 
-	// 她在这个频道回覆过哪些讯息、回了什么（原文帐本：她的讯息挂着回覆）。聊天回放在重启后用这个接上她当时的回答。
-	// 她当时的回答（重启后 history-view 记的已送出回答是空的，从原文帐本补）：
-	// 挂了回覆的，照回覆的那则；一般群聊、私讯的回答不挂回覆（Codex 第 1 轮），就取那则之后、
-	// 下一则群友讯息之前她说的话（心跳说的话另外放，不算）。只看这个频道。
-	replies(target, ids, botId) {
+	// 她每次送出的回答（桥接送出后 history-view 记一笔）：哪个频道、回应哪则讯息、送了什么。
+	// 重启后 history-view 记在记忆体里的已送出回答是空的，回放从这里接上她当时的回答（Codex 第 2 轮：
+	// 一般回答不挂回覆，用时间先后去猜会挂错）。跟原文帐本放在一起，只给同一个频道读。
+	rememberReply(channel, event, text, now = Date.now()) {
+		if (!DISCORD_ID.test(String(channel)) || !DISCORD_ID.test(String(event)))
+			return;
+		if (typeof text !== 'string' || !text.trim()) return;
+		this.append(
+			this.repliesFile,
+			{
+				t: new Date(now).toISOString(),
+				channel,
+				event,
+				text: text.trim().slice(0, 1000),
+			},
+			now,
+		);
+	}
+
+	// 她当时的回答（重启后回放用）：送出时记下的（rememberReply），加上原文帐本里她挂了回覆的。只看这个频道。
+	replies(target, ids, botId, now = Date.now()) {
 		const wanted = new Set(ids);
 		const result = new Map();
-		if (!wanted.size || !DISCORD_ID.test(botId ?? '') || !this.runtime.archive)
-			return result;
-		const rows = this.runtime.archive
-			.load({ since: Date.now() - SAID_KEEP_MS })
-			.filter((row) => row.channel_id === target.channelId);
-		const deleted = new Set(
-			rows.filter((row) => row.kind === 'delete').map((row) => row.id),
-		);
-		const heartbeat = new Set(
-			this.said(target)
-				.map((row) => row.sent)
-				.filter(Boolean),
-		);
-		const add = (id, text) =>
-			result.set(id, [...(result.get(id) ?? []), text].slice(-6));
-		let open;
-		for (const row of rows) {
-			if (row.kind !== 'message' || deleted.has(row.id)) continue;
-			if (!row.bot) {
-				open = wanted.has(row.id) ? row.id : undefined;
-				continue;
+		if (!wanted.size) return result;
+		const add = (id, text) => {
+			const texts = result.get(id) ?? [];
+			if (!texts.includes(text)) result.set(id, [...texts, text].slice(-6));
+		};
+		let lines;
+		try {
+			lines = readFileSync(this.repliesFile, 'utf8').split('\n');
+		} catch {
+			lines = [];
+		}
+		for (const line of lines) {
+			if (!line) continue;
+			try {
+				const row = JSON.parse(line);
+				if (
+					row.channel === target.channelId &&
+					wanted.has(row.event) &&
+					now - Date.parse(row.t) <= SAID_KEEP_MS &&
+					typeof row.text === 'string' &&
+					row.text.trim()
+				)
+					add(row.event, row.text.trim());
+			} catch {
+				/* 坏掉的一行略过。 */
 			}
-			const text = typeof row.content === 'string' ? row.content.trim() : '';
-			if (row.author_id !== botId || !text || heartbeat.has(row.id)) continue;
-			if (row.reply_to) {
-				if (wanted.has(row.reply_to)) add(row.reply_to, text);
-			} else if (open) add(open, text);
+		}
+		if (DISCORD_ID.test(botId ?? '') && this.runtime.archive) {
+			const rows = this.runtime.archive
+				.load({ since: now - SAID_KEEP_MS })
+				.filter((row) => row.channel_id === target.channelId);
+			const deleted = new Set(
+				rows.filter((row) => row.kind === 'delete').map((row) => row.id),
+			);
+			for (const row of rows)
+				if (
+					row.kind === 'message' &&
+					row.bot &&
+					row.author_id === botId &&
+					wanted.has(row.reply_to) &&
+					!deleted.has(row.id) &&
+					typeof row.content === 'string' &&
+					row.content.trim() &&
+					!result.has(row.reply_to)
+				)
+					add(row.reply_to, row.content.trim());
 		}
 		return new Map(
 			[...result].map(([id, texts]) => [id, texts.join('\n').slice(0, 1000)]),
@@ -926,12 +967,12 @@ export class HeartbeatSessions {
 		const sent = await transport.say(target, said, checked);
 		// 没真的送出去（贴图全被拿掉、准备时被取消）：不记进对话、不报帐（Codex 第 1 轮）。
 		if (!DISCORD_ID.test(String(sent?.id ?? ''))) return 'failed';
-		const shown =
-			typeof sent.shown === 'string' && sent.shown.trim()
-				? sent.shown.trim()
-				: said;
+		// 回放只放 Discord 真的收到的字（只有贴图就没有字，不放）（Codex 第 2 轮）。
+		const shown = String(
+			typeof sent.content === 'string' ? sent.content : (sent.shown ?? said),
+		).trim();
 		try {
-			this.recordSaid(target, prompt.id, sent.id, shown);
+			if (shown) this.recordSaid(target, prompt.id, sent.id, shown);
 		} catch {
 			/* 记不下来只影响之后的回放。 */
 		}

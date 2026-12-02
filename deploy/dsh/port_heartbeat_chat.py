@@ -98,15 +98,18 @@ HEARTBEAT_TURN = """\t// #1 心跳：在这个频道的聊天会话里跑一轮�
 \t\t\ttry {
 \t\t\t\tsocialFollowup(agent, prompt);
 \t\t\t\tlet wait = await awaitSocialTurn(agent, prompt, { signal, deadlineMs });
-\t\t\t\t// 中止的那一刻这则刚被宿主领走、还没记进会话（取消不到）：等它进来再取消，最多 2 秒（Codex 第 1 轮）。
-\t\t\t\tfor (let i = 0; signal?.aborted && wait.status === "deadline-not-entered" && agent.status !== "idle" && i < 20; i++) {
+\t\t\t\t// 中止的那一刻这则刚被宿主领走、还没记进会话（取消不到）：会话还在忙就等它进来再取消（Codex 第 1、2 轮）。
+\t\t\t\tfor (let i = 0; signal?.aborted && wait.status === "deadline-not-entered" && agent.status !== "idle" && i < 100; i++) {
 \t\t\t\t\tawait new Promise((resolve) => setTimeout(resolve, 100));
 \t\t\t\t\twait = await awaitSocialTurn(agent, prompt, { signal, deadlineMs, poll: 0 });
 \t\t\t\t}
 \t\t\t\t// 让位：不用她这一轮的文字，也不在队伍里等落盘，群友的讯息马上轮到。
 \t\t\t\tif (signal?.aborted) return { status: "yielded" };
 \t\t\t\tconst flushable = this.ctx.get("sessions");
-\t\t\t\tif (flushable !== void 0) await socialBounded(flushable.flush(agent.session), AbortSignal.timeout(5e3));
+\t\t\t\t// 落盘也一样：有人说话就不等（Codex 第 2 轮）。
+\t\t\t\tif (flushable !== void 0) await socialBounded(flushable.flush(agent.session),
+\t\t\t\t\tsignal ? AbortSignal.any([signal, AbortSignal.timeout(5e3)]) : AbortSignal.timeout(5e3));
+\t\t\t\tif (signal?.aborted) return { status: "yielded" };
 \t\t\t\tconst events = agent.session.snapshotEvents?.() ?? agent.session.events ?? [];
 \t\t\t\tconst promptSeq = socialPromptSeq(events, prompt);
 \t\t\t\tif (promptSeq === void 0) return { status: wait.status, timedOut: wait.timedOut };
@@ -142,20 +145,25 @@ TRANSPORT = """  send: (channelId, text, signal) => rest.createMessage(channelId
     let sent;
     if (prepared.text.trim()) sent = await rest.createMessage(target.channelId, prepared.text, undefined, signal);
     if (prepared.files.length && !signal?.aborted) try {
-      const withFiles = await rest.createMessageWithFiles(target.channelId, "", prepared.files);
+      // 带图的也接上中止讯号（有讯号就只试一次、不因 429 重试）（Codex 第 2 轮）。
+      const withFiles = await rest.createMessageWithFiles.call(
+        { request: (method, path, body, form) => rest.request(method, path, body, form, signal) },
+        target.channelId, "", prepared.files);
       sent ??= withFiles;
     } catch (error) {
       if (!sent) throw error;
     }
     if (sent) participation.recordReply(target.channelId, prepared.text || text, sent.id);
-    // 回传实际送出的字（换掉贴图标记后的），回放只放这个（Codex 第 1 轮）。
-    return sent && { ...sent, shown: prepared.text.trim() || text };
+    // 回传实际送出的字（换掉贴图标记后的；只有贴图就是空的），回放只放这个（Codex 第 1、2 轮）。
+    return sent && { ...sent, shown: prepared.text.trim() };
   },
 };"""
 
 PROVIDER = """    memories: (target,signal) => scopeAuthority.historyMemories(target,signal,ctx.get('socialHeartbeatSessions')?.runtime),
     // #1：回放拿得到心跳在这个频道说过的话，与她在原文帐本里的回答（重启后 sent 记录是空的）。只拿这个频道、这个会话的。
     said: (target) => ctx.get('socialHeartbeatSessions')?.said(target) ?? [],
+    // 她每次送出的回答记到磁碟：回了哪则、回了什么（重启后回放用；只给同一个频道读）。
+    remember: (channel,event,text) => ctx.get('socialHeartbeatSessions')?.rememberReply(channel,event,text),
     replies: (target,ids) => ctx.get('socialHeartbeatSessions')?.replies(target,ids,botUserId) ?? new Map(),
 """
 

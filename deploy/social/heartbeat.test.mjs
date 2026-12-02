@@ -71,6 +71,9 @@ const restOf = (rows) => async (path) => {
 		author: { id: found.author_id, bot: found.bot, username: found.author },
 		content: found.content,
 		timestamp: found.t,
+		...(found.reply_to
+			? { message_reference: { message_id: found.reply_to } }
+			: {}),
 		...(found.referenced
 			? { referenced_message: { author: { id: found.referenced } } }
 			: {}),
@@ -139,7 +142,12 @@ test('#1 群聊素材：回覆她很久以前（时限以外）说的话，照 D
 			reply_to: '1099999999999999999',
 			referenced: BOT,
 		}),
-		row(NOW - 10 * 60_000, BOB, '今天晚餐想吃紅燒肉配白飯好了'),
+		// 是回覆，但 Discord 没附上被回覆的那则：查不到是不是回她的，不拿。
+		row(NOW - 15 * 60_000, BOB, '那個後來我也有去試試看真的不錯', {
+			reply_to: '1099999999999999998',
+			n: 1,
+		}),
+		row(NOW - 10 * 60_000, BOB, '今天晚餐想吃紅燒肉配白飯好了', { n: 2 }),
 	];
 	const chat = new HeartbeatChat(archiveOf(rows), restOf(rows), {
 		now: () => NOW,
@@ -611,31 +619,25 @@ test('#1 她在帐本里的回答（重启后回放用）：只拿这个频道�
 	}
 });
 
-test('#1 她在帐本里的回答：一般回答不挂回覆（群聊、私讯）也算——那则之后、下一则群友讯息之前她说的；心跳说的不算', () => {
+test('#1 她当时的回答：一般回答不挂回覆（群聊、私讯）也找得到——送出时记下回了哪则；两个人插话交错也不会挂错；别的频道读不到', () => {
 	const { adapter, cleanup } = setup();
 	try {
-		const asked = row(NOW - HOUR, ALICE, `<@${BOT}> 你最喜歡哪種海鳥？`);
-		const answer = row(NOW - HOUR + 60_000, BOT, '信天翁吧', { n: 1 });
-		const more = row(NOW - HOUR + 70_000, BOT, '飛好幾天不落地', { n: 2 });
-		const other = row(NOW - HOUR + 120_000, BOB, '我比較喜歡企鵝欸大家覺得呢', {
-			n: 3,
+		const askA = row(NOW - HOUR, ALICE, `<@${BOT}> 伺服器現在有開嗎？`);
+		const askB = row(NOW - HOUR + 30_000, BOB, `<@${BOT}> 要不要先公告維護？`, {
+			n: 1,
 		});
-		const toBob = row(NOW - HOUR + 180_000, BOT, '企鵝也可愛', { n: 4 });
-		const beat = row(NOW - HOUR + 240_000, BOT, '北極燕鷗一年飛九萬公里', {
-			n: 5,
-		});
-		const rows = [asked, answer, more, other, toBob, beat];
+		// 她回 A 的那句（不挂回覆）比 B 的问题晚送到 Discord。
+		const toA = row(NOW - HOUR + 40_000, BOT, '沒開，在維護', { n: 2 });
+		const rows = [askA, askB, toA];
 		adapter.runtime.archive = {
 			load: ({ since } = {}) =>
 				rows.filter((entry) => !since || Date.parse(entry.t) >= since),
 		};
-		adapter.recordSaid(target, 'hb-1', beat.id, beat.content);
+		adapter.rememberReply(CHANNEL, askA.id, '沒開，在維護');
+		adapter.rememberReply('1100000000000000099', askB.id, '別的頻道的回答');
 		assert.deepEqual(
-			[...adapter.replies(target, [asked.id, other.id], BOT)],
-			[
-				[asked.id, '信天翁吧\n飛好幾天不落地'],
-				[other.id, '企鵝也可愛'],
-			],
+			[...adapter.replies(target, [askA.id, askB.id], BOT)],
+			[[askA.id, '沒開，在維護']],
 		);
 	} finally {
 		cleanup();

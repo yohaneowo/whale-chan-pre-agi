@@ -104,7 +104,9 @@ export class HeartbeatChat {
 			(target.ownerId && message.author.id !== target.ownerId) ||
 			typeof message.content !== 'string' ||
 			// 回覆她的（就算她那则早于时限、不在帐本这段里）：照 Discord 回的被回覆者认（Codex 第 1 轮）。
-			(botId && message.referenced_message?.author?.id === botId)
+			(botId && message.referenced_message?.author?.id === botId) ||
+			// 是回覆、但 Discord 没附上被回覆的那则（查不到回覆的是谁）：不拿（Codex 第 2 轮）。
+			(message.message_reference?.message_id && !message.referenced_message)
 		)
 			return null;
 		const text = this.text(message.content);

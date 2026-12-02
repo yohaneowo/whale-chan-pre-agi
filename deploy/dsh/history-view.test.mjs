@@ -69,6 +69,7 @@ const texts = new Map([
 ]);
 let said = [];
 let archived = new Map();
+const remembered = [];
 historyView.install({
 	owns: (id) => id === SESSION,
 	ancestor: async () => null,
@@ -99,6 +100,14 @@ historyView.install({
 		new Map(
 			ids.filter((id) => archived.has(id)).map((id) => [id, archived.get(id)]),
 		),
+	remember: (channel, event, text) => remembered.push([channel, event, text]),
+});
+
+test('#1 桥接送出的每个回答都交给闸道记到磁碟（重启后回放接得上，不用猜）', () => {
+	const elsewhere = snowflake(now - 3 * HOUR, 7); // 别的测试没用到的讯息
+	historyView.sent(CHANNEL, elsewhere, '  信天翁吧  ');
+	historyView.sent(CHANNEL, 'not-an-id', '不记');
+	assert.deepEqual(remembered, [[CHANNEL, elsewhere, '信天翁吧']]);
 });
 
 const textOf = (message) => message.content.map((block) => block.text).join('');
