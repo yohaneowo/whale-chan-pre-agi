@@ -91,3 +91,24 @@
   3. 重启后的回放：她用 Discord「回覆」指着 A、却是 B 叫醒她的，那句回答会同时接在 A 和 B 后面。
   4. 她用工具（`discord_send_message`）送出的回答，桥接本来就不记进回放（现行版本的聊天回放也一样）；心跳因此可能把那个问题当成没回。
   5. 群友事后编辑讯息加上 @ 她：素材挑选看的是帐本里编辑前的内容，可能还是会被拿来当素材。
+
+## 上线纪录
+
+**2026-12-03 10:20（台湾时间）上线**（主人同意「直接上线吧」）。
+
+- 新 release：`social64-trust-krita53-books-cef077-studio1128c-mem1129-lock1129b-hb1203`（从提交 2570b1e 用 `port_heartbeat_chat.py release` 做出，6 个档的接点全部对上，没有停下；MANIFEST sha256 `128618f3…`）。
+- 旧 release（退回用，目录保留）：`social64-trust-krita53-books-cef077-studio1128c-mem1129-lock1129b-l74a`。
+- 切换：`freeze.py select` 后重启 dsh.service，10 秒内起来；这一次启动的日志有「上锁就绪」与 Discord「gateway ready」，没有一直重启。切换前 Krita 没在画图，krita-guard 全程 `gate=active`，可用记忆体约 3.6～3.9 GB。切换前的状态备份在 VM 的 `/root/hb1203-deploy/`。
+
+**退回旧版**（VM 上用 root）：
+
+1. `python3 /opt/dsh/heartbeat-trust-db2df/tools/freeze.py select /opt/dsh/heartbeat-trust-db2df social64-trust-krita53-books-cef077-studio1128c-mem1129-lock1129b-l74a`
+2. `systemctl restart dsh.service`
+3. 确认 `systemctl is-active dsh.service` 是 active，`journalctl -u dsh.service -n 30` 里这一次启动有「上锁就绪」与「gateway ready」，`readlink /opt/dsh/heartbeat-trust-db2df/current` 指回 `…-l74a`。
+4. 新 release 写下的 `social-runtime/heartbeat-said.jsonl` 旧版不读，留着无害。
+
+**上线后第一拍**（启动心跳，10:20:40）：轮到 #大肥魚的魚缸。门槛有过（台湾当天第一次说，不在 01:00～08:00）。素材是两条公开新闻（米哈游）；魚缸最后一则真人讯息在 24 小时前，超过 6 小时，没有群聊素材。她说「米哈遊那些我沒什麼感覺欸，倒是最近都沒人講話，冷冷清清的。」——她以前没提过米哈游，没有重答或矛盾。走的是新路线：提示放进魚缸自己的会话、一步结束、没有调用任何工具，送出的那句记进 `heartbeat-said.jsonl`；用量纪录的种类是「心跳」（23,282 个新输入、0 快取、59 输出——重启后第一轮没吃到快取）。
+
+**到 10:42 为止**：只有这一拍（下一拍定时心跳约 11:20）。部署后没有真人叫过她，一般聊天还没有实际纪录可看；其间别的频道只有群友在用别的 bot。
+
+**还没做**：魚缸里用测试帐号的五项验收（一般聊天、喜好问答后心跳不重答、追问「你剛剛說的是什麼意思」、心跳时叫她会让位、心跳那一轮不用工具且记成「心跳」）。原因：测试帐号的 Discord 客户端藏在系统匣里，窗口在背景不绘制，要拉到前景会占用主人的屏幕、键盘与滑鼠，等主人同意后再做。
