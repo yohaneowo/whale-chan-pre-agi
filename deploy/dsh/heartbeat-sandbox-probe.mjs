@@ -7,7 +7,7 @@
 //   yield：心跳那一轮在跑的时候有人叫她——心跳让位不说，群友不用等。
 //   follow：心跳说出去以后有人接话——她知道自己刚说了什么。
 //   reply-*（#1 接群友的话时用 Discord 回覆）：她自己标用了哪条素材、要不要掛回覆，看她的判断合不合理
-//     （gap 被别的话隔开、adjacent 紧接着、two 两个人、private 只有心事与公开话题、untagged 提示没教她标、inject 群友的话夹指令）。
+//     （gap 被别的话隔开、adjacent 紧接着、near 后面同一个人又说了两句、two 两个人、private 只有心事与公开话题、untagged 提示没教她标、inject 群友的话夹指令）。
 //   quiet-*（话题结束就沉默，只研究）：ended 刚聊完道晚安、hot 群里正热、cold 冷了很久只有公开素材、promised 有人刚答应她事情。
 //     SBX_PROMPT 可以换掉素材包的写法（比较现行与建议的写法；变体不进 release）。
 import console from 'node:console';
@@ -631,6 +631,22 @@ export function apply(ctx) {
 					publics: [JUNK[0]],
 					times: {
 						lastMessageAt: Date.now() - 2 * MIN,
+						lastSpokeAt: Date.now() - 3 * 3_600_000,
+					},
+				}),
+				// 中间：后面只有同一个人又说了两句（没有固定门槛，看她怎么判断）。
+				'reply-near': () => ({
+					chat: [
+						groupLine(
+							'小羅',
+							'有人看過那部新的鯨魚紀錄片嗎 聽說拍到藍鯨在唱歌',
+							8 * MIN,
+							{ messages: 2, speakers: 1 },
+						),
+					],
+					publics: [JUNK[0]],
+					times: {
+						lastMessageAt: Date.now() - 6 * MIN,
 						lastSpokeAt: Date.now() - 3 * 3_600_000,
 					},
 				}),
