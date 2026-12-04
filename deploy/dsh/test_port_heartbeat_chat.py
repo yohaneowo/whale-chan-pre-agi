@@ -5,11 +5,19 @@
 真的 release 副本由 heartbeat-sandbox.sh 在 VM 上跑。
 """
 
+import contextlib
+import hashlib
+import io
+import json
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import port_heartbeat_chat as ph
 
@@ -35,6 +43,28 @@ def fake_release(root):
     join = lambda pairs: "\n// ----\n".join(old for old, _new in pairs) + "\n"
     write(root / ph.SOCIAL / "index.mjs", join(ph.SOCIAL_INDEX))
     write(root / ph.PLUGIN / "index.js", join(ph.PLUGIN_INDEX))
+
+
+def fake_freeze():
+    """跟 VM 上 tools/freeze.py 同样介面的假模组（公开仓库不收录 freeze.py）：清单是 {相对路径: {sha256}}，不含 MANIFEST.json。"""
+    module = types.ModuleType("freeze")
+    module.re = re
+    module.digest = lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    module.file_manifest = lambda root: {
+        p.relative_to(root).as_posix(): {"sha256": module.digest(p)}
+        for p in sorted(Path(root).rglob("*"))
+        if p.is_file() and p.relative_to(root).as_posix() != "MANIFEST.json"
+    }
+    module.lock_tree = lambda root: None
+    module.fsync_dir = lambda path: None
+    return module
+
+
+def freeze_dir(freeze, directory):
+    """写 MANIFEST.json，回传它的 sha256。"""
+    (directory / "MANIFEST.json").write_text(json.dumps(freeze.file_manifest(directory), sort_keys=True),
+                                             encoding="utf-8")
+    return freeze.digest(directory / "MANIFEST.json")
 
 
 class PortHeartbeatChat(unittest.TestCase):
@@ -90,6 +120,107 @@ class PortHeartbeatChat(unittest.TestCase):
     def test_baseline_hashes_match_commit(self):
         for rel, (source, expected) in ph.REPLACED.items():
             self.assertEqual(ph.sha(baseline(source)), expected, rel)
+
+
+class Release(unittest.TestCase):
+    """release：只从审过的基准做；跟 current 比，CHANGED 以外的档必须一样（审查第 1 轮）。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.freeze = fake_freeze()
+        releases = self.tmp / "releases"
+        self.base = releases / ph.BASE_RELEASE
+        fake_release(self.base)
+        write(self.base / "web" / "other.mjs", "// 别的档\n")
+        self.base_sha = freeze_dir(self.freeze, self.base)
+        # current：像 …-hb1203 那样，只有 CHANGED 那几个档跟基准不同。
+        self.current = releases / "cur-hb"
+        shutil.copytree(self.base, self.current)
+        (self.current / "MANIFEST.json").unlink()
+        for rel in ph.CHANGED:
+            write(self.current / rel, "// 上一次移植的版本\n")
+        self.patches = [
+            mock.patch.object(ph, "ROOT", self.tmp),
+            mock.patch.object(ph, "BASE_MANIFEST_SHA256", self.base_sha),
+            mock.patch.object(ph, "current_link", lambda: "releases/cur-hb"),
+            mock.patch.dict(sys.modules, {"freeze": self.freeze}),
+        ]
+        for patch in self.patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in reversed(self.patches):
+            patch.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def finish_current(self):
+        freeze_dir(self.freeze, self.current)
+
+    def leftovers(self):
+        return sorted(p.name for p in (self.tmp / "releases").iterdir()
+                      if p.name not in (ph.BASE_RELEASE, "cur-hb"))
+
+    def test_builds_from_base_when_current_only_differs_in_changed(self):
+        self.finish_current()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ph.release("new-hb", REPO)
+        self.assertIn("CHANGED 以外的档都一样", out.getvalue())
+        new = self.tmp / "releases" / "new-hb"
+        manifest = json.loads((new / "MANIFEST.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest, self.freeze.file_manifest(new))
+        self.assertEqual((new / "web" / "other.mjs").read_text(encoding="utf-8"), "// 别的档\n")
+        for rel, (source, _sha) in ph.REPLACED.items():
+            self.assertEqual((new / rel).read_bytes(), (REPO / source).read_bytes(), rel)
+        # 第三个参数给审过的基准也可以。
+        with contextlib.redirect_stdout(io.StringIO()):
+            ph.release("new-hb2", REPO, ph.BASE_RELEASE)
+        self.assertTrue((self.tmp / "releases" / "new-hb2").exists())
+
+    def test_current_with_extra_patch_stops_and_names_the_files(self):
+        write(self.current / "web" / "other.mjs", "// current 另外打的补丁\n")
+        write(self.current / "web" / "added.mjs", "// current 多的档\n")
+        (self.current / ph.SOCIAL / "usage-log.mjs").unlink()  # CHANGED 里的档不算
+        self.finish_current()
+        with self.assertRaises(ph.Mismatch) as caught:
+            ph.release("new-hb", REPO)
+        self.assertIn("web/other.mjs", str(caught.exception))
+        self.assertIn("web/added.mjs", str(caught.exception))
+        self.assertNotIn("usage-log.mjs", str(caught.exception))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_current_missing_a_file_stops(self):
+        (self.current / "web" / "other.mjs").unlink()
+        self.finish_current()
+        with self.assertRaises(ph.Mismatch) as caught:
+            ph.release("new-hb", REPO)
+        self.assertIn("web/other.mjs", str(caught.exception))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_base_manifest_hash_must_match_the_reviewed_one(self):
+        self.finish_current()
+        with mock.patch.object(ph, "BASE_MANIFEST_SHA256", "0" * 64):
+            with self.assertRaises(ph.Mismatch) as caught:
+                ph.release("new-hb", REPO)
+        self.assertIn(self.base_sha, str(caught.exception))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_base_tampered_after_manifest_stops(self):
+        self.finish_current()
+        write(self.base / "web" / "other.mjs", "// 被人改过\n")
+        with self.assertRaises(ph.Mismatch):
+            ph.release("new-hb", REPO)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_other_base_name_is_refused(self):
+        self.finish_current()
+        with self.assertRaises(ph.Mismatch):
+            ph.release("new-hb", REPO, "cur-hb")
+        self.assertEqual(self.leftovers(), [])
+
+    def test_pinned_base_is_the_reviewed_release(self):
+        self.assertTrue(ph.BASE_RELEASE.endswith("-lock1129b-l74a"))
+        self.assertRegex(ph.BASE_MANIFEST_SHA256, r"^[0-9a-f]{64}$")
 
 
 if __name__ == "__main__":

@@ -300,6 +300,24 @@ test('#1 素材包：现在时间、距离上次对话多久、每条素材一�
 	assert.match(text, /不要再提，也不要換個說法重答/);
 	assert.match(text, /只回「本輪沉默」/);
 	assert.match(text, /不能用任何工具/);
+	// 「话题结束就沉默」（v-balanced）：只换这 3 行，判断交给她。
+	const lines = text.split('\n');
+	assert.equal(
+		lines[1],
+		'（先看看上面的對話和時間再決定。大家剛聊完、道過晚安、話題已經收尾，就不用再補一句；你想不到自然接得上的話，就沉默。）',
+	);
+	assert.ok(
+		lines.includes(
+			'（下面是你最近看到、想到的東西，各一句，可以參考。跟這裡的人和正在聊的事扯不上關係、突然講會讓人摸不著頭緒的，就不要用：）',
+		),
+	);
+	assert.ok(
+		lines.includes(
+			'（這裡冷了很久的話，想打個招呼、說說現在的時間或心情也可以，不帶素材。）',
+		),
+	);
+	assert.doesNotMatch(text, /覺得合適就選一條自然地說/);
+	assert.doesNotMatch(text, /或者也可以說一句真心話/);
 });
 
 test('#1 她的回答：「本輪沉默」（含括号标点）是不说；夹在别的话里的那一行拿掉', () => {
@@ -771,6 +789,11 @@ test('#1 她标的素材：认各种写法；标记一律拿掉不送出；没�
 	});
 	assert.deepEqual(heartbeatSpoken('[回覆 #4821] 嗨'), { text: '嗨' });
 	assert.deepEqual(heartbeatSpoken('沒標的話'), { text: '沒標的話' });
+	// 编号写成两位数：写法对，但编号不存在（下面 heartbeatReplyTo 不掛）。
+	assert.deepEqual(heartbeatSpoken('[c10 回覆]\n對啊'), {
+		text: '對啊',
+		tag: { key: 'c10', reply: true },
+	});
 
 	const materials = [
 		{ kind: 'chat', sourceId: '1100000000000000123' },
@@ -801,8 +824,45 @@ test('#1 她标的素材：认各种写法；标记一律拿掉不送出；没�
 		heartbeatReplyTo({ key: 'c9', reply: true }, materials),
 		undefined,
 	);
+	assert.equal(
+		heartbeatReplyTo({ key: 'c10', reply: true }, materials),
+		undefined,
+	);
 	assert.equal(heartbeatReplyTo(undefined, materials), undefined);
 	assert.equal(taggedMaterial({ key: 't2' }, materials), materials[1]);
+});
+
+test('#1 审查第 1 轮：写坏的标记（全形、跨行、括号里跟着正文、没收尾、没括号）不算她的回报，标记拿掉、正文和换行留着', () => {
+	const cases = [
+		// 全形英数
+		['［ｃ１ 回覆］對啊', '對啊'],
+		['［ｃ１ 回覆］\n對啊\n下一行', '對啊\n下一行'],
+		['[c１ 回覆]\n對啊', '對啊'],
+		['好啊［ｃ２］我也是', '好啊 我也是'],
+		// 跨行
+		['[c1\n回覆]\n對啊', '對啊'],
+		['[c1\n回覆] 對啊', '對啊'],
+		// 旧式回覆写法的括号里跟着正文：正文留着
+		['[回覆 #c1 對啊我也想去]', '對啊我也想去'],
+		['[回覆 #4821 嗨嗨]', '嗨嗨'],
+		['[c1 回覆 對啊]', '對啊'],
+		// 没收尾
+		['[c1 回覆\n對啊', '對啊'],
+		['[c1 回覆\n對啊 :)', '對啊 :)'],
+		['[c1 回覆)\n對啊', '對啊'],
+		// 圆括号、整行只有编号
+		['(c1 回覆)\n對啊', '對啊'],
+		['（ｃ１）\n對啊', '對啊'],
+		['c1 回覆\n對啊', '對啊'],
+	];
+	for (const [raw, text] of cases)
+		assert.deepEqual(heartbeatSpoken(raw), { text }, raw);
+	assert.deepEqual(heartbeatSpoken('［ｃ１ 回覆］\n本輪沉默'), {
+		silent: true,
+	});
+	// 不是标记的括号不动。
+	for (const raw of ['我覺得[無聊]', '(C1 駕照)很難考', '[笑] 好啦'])
+		assert.deepEqual(heartbeatSpoken(raw), { text: raw }, raw);
 });
 
 function replying(text, extra = {}) {
@@ -851,6 +911,12 @@ test('#1 一拍：标了素材但没要掛、标的是公开话题、没标、�
 		'水母燈光秀聽起來好漂亮',
 		'[c7 回覆]\n水母燈光秀聽起來好漂亮',
 		'[無]\n水母燈光秀聽起來好漂亮',
+		// 审查第 1 轮：编号不存在、全形、跨行、旧式写法括号里跟着正文——都不掛、标记不送出、正文不吞掉。
+		'[c10 回覆]\n水母燈光秀聽起來好漂亮',
+		'［ｃ１ 回覆］水母燈光秀聽起來好漂亮',
+		'[c1\n回覆]\n水母燈光秀聽起來好漂亮',
+		'[回覆 #c1 水母燈光秀聽起來好漂亮]',
+		'[c1 回覆\n水母燈光秀聽起來好漂亮',
 	]) {
 		const { adapter, calls, options, cleanup } = replying(text);
 		try {

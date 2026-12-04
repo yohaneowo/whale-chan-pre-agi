@@ -1,4 +1,4 @@
-"""#1 心跳改回对话里开口：从现行 release（…-lock1129b-l74a，提交 74a8fde）做出新 release（VM 上用 root 跑）。
+"""#1 心跳改回对话里开口：从审过的基准 release（…-lock1129b-l74a，提交 74a8fde）做出新 release（VM 上用 root 跑）。
 
 跟 port_leftovers.py 一样，release 有仓库里没有的补丁，所以不能用仓库重建：
 1. 仓库里收了基准的档（sha256 跟现行 release 一字不差，见提交 47e7d44），整个换成这一版：
@@ -15,9 +15,13 @@
   python3 port_heartbeat_chat.py stage <旧 release 目录> <新目录> <仓库根目录>
       只做一份复本（沙盒与重现脚本用，不写 MANIFEST）。
   python3 port_heartbeat_chat.py release <新 release 名字> <仓库根目录> [基准 release 名字]
-      照 freeze.py 的规矩做出真正的 release（MANIFEST、唯读），核对只差这几个档。不会切换过去。
-      基准预设是 current；current 已经是移植过的版本（例如 …-hb1203）时，要指定没移植过的那一版
-      （…-lock1129b-l74a），脚本一样从它整个重做（换掉的档以仓库这一版为准）。
+      照 freeze.py 的规矩做出真正的 release（MANIFEST、唯读）。不会切换过去。
+      一律从审过的基准（BASE_RELEASE，没移植过的 …-lock1129b-l74a）整个重做，换掉的档以仓库这一版为准；
+      第三个参数可以省略，给了也要是同一版。三道核对，任何一道不过就整个停下、不留新 release：
+      1. 基准的 MANIFEST.json 的 sha256 要等于 BASE_MANIFEST_SHA256（审查时那一份）；
+      2. 新 release 跟基准比，只差 CHANGED 这几个档；
+      3. 新 release 跟 current（现在上线的那一版）比，CHANGED 以外的档都要一字不差——
+         current 若另外打过补丁，停下并列出是哪些档（审查第 1 轮：只跟旧基准比会把那些补丁悄悄丢掉）。
 """
 
 import hashlib
@@ -29,6 +33,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path("/opt/dsh/heartbeat-trust-db2df")
+# 审过的基准：没移植过的那一版，MANIFEST.json 的 sha256 固定（2026-12-04 在 VM 上唯读核对）。
+BASE_RELEASE = "social64-trust-krita53-books-cef077-studio1128c-mem1129-lock1129b-l74a"
+BASE_MANIFEST_SHA256 = "8d62c4fcfef03e428b1337fd38bdda60e36345b7b16f65709b180036487f783d"
 SOCIAL = "web/node_modules/dsh-social-runtime"
 PLUGIN = "web/node_modules/dsh-plugin-discord/lib"
 
@@ -245,23 +252,43 @@ def stage(old, new, repo):
     return sorted(texts)
 
 
+def current_link():
+    """current 指向哪个 release（相对 ROOT，例如 releases/…-hb1203）。"""
+    return os.readlink(ROOT / "current")
+
+
+def drift(manifest, current_manifest):
+    """CHANGED 以外、新 release 跟 current 不一样的档（多的、少的、内容不同的都算）。"""
+    return sorted(k for k in set(manifest) | set(current_manifest)
+                  if k not in CHANGED and manifest.get(k) != current_manifest.get(k))
+
+
+def checked_manifest(freeze, directory, label):
+    """读 release 的 MANIFEST.json，并核对目录里的档跟它一致。回传 (原始位元组, 内容)。"""
+    data = (directory / "MANIFEST.json").read_bytes()
+    manifest = json.loads(data)
+    if freeze.file_manifest(directory) != manifest:
+        raise Mismatch(f"{label}跟它的 MANIFEST 对不上")
+    return data, manifest
+
+
 def release(name, repo, base=None):
     sys.path.insert(0, str(ROOT / "tools"))
     import freeze
     if not freeze.re.fullmatch(r"[a-z0-9-]{3,72}", name):
         raise Mismatch("名字不合 freeze.py 的规矩（小写、数字、-，3～72 字）")
-    current = os.readlink(ROOT / "current")
-    if base is not None:
-        if not freeze.re.fullmatch(r"[a-z0-9-]{3,72}", base):
-            raise Mismatch("基准 release 名字不合规矩")
-        current = f"releases/{base}"
-    old = ROOT / current
+    if base is not None and base != BASE_RELEASE:
+        raise Mismatch(f"基准只能是审过的 {BASE_RELEASE}（换基准要先审过、再改 BASE_RELEASE 与 BASE_MANIFEST_SHA256）")
+    old = ROOT / "releases" / BASE_RELEASE
+    current_rel = current_link()
+    current = ROOT / current_rel
     new = ROOT / "releases" / name
     if new.exists():
         raise Mismatch("新 release 已经存在")
-    old_manifest = json.loads((old / "MANIFEST.json").read_bytes())
-    if freeze.file_manifest(old) != old_manifest:
-        raise Mismatch("现行 release 跟它的 MANIFEST 对不上")
+    old_data, old_manifest = checked_manifest(freeze, old, "基准 release ")
+    if sha(old_data) != BASE_MANIFEST_SHA256:
+        raise Mismatch(f"基准 release 的 MANIFEST sha256 是 {sha(old_data)}，不是审过的 {BASE_MANIFEST_SHA256}")
+    _current_data, current_manifest = checked_manifest(freeze, current, "现行 release（current）")
     tmp = Path(tempfile.mkdtemp(prefix=".stage-", dir=ROOT / "releases"))
     tmp.rmdir()
     try:
@@ -270,7 +297,12 @@ def release(name, repo, base=None):
         manifest = freeze.file_manifest(tmp)
         changed = sorted(k for k in set(manifest) | set(old_manifest) if manifest.get(k) != old_manifest.get(k))
         if changed != CHANGED:
-            raise Mismatch(f"跟预期的差异不一样：{changed}")
+            raise Mismatch(f"跟基准比，差异不是预期的那几个档：{changed}")
+        lost = drift(manifest, current_manifest)
+        if lost:
+            shown = "、".join(lost[:20]) + (f" 等 {len(lost)} 个" if len(lost) > 20 else "")
+            raise Mismatch(f"current（{current_rel}）有这次改动清单以外的档跟新 release 不一样，"
+                           f"照做会把它们换回基准的版本：{shown}")
         (tmp / "MANIFEST.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
         freeze.lock_tree(tmp)
         tmp.rename(new)
@@ -285,10 +317,14 @@ def release(name, repo, base=None):
     if freeze.file_manifest(new) != json.loads((new / "MANIFEST.json").read_bytes()):
         raise Mismatch("新 release 写完以后跟 MANIFEST 对不上")
     if freeze.file_manifest(old) != old_manifest:
-        raise Mismatch("现行 release 被动到了")
-    print("新 release 做好了：", name, "（从", current, "）")
+        raise Mismatch("基准 release 被动到了")
+    if freeze.file_manifest(current) != current_manifest:
+        raise Mismatch("现行 release（current）被动到了")
+    print("新 release 做好了：", name, "（从基准", BASE_RELEASE, "）")
+    print("跟 current（", current_rel, "）比：CHANGED 以外的档都一样")
     for c in changed:
-        print("  ", c, manifest[c]["sha256"][:16])
+        mark = "跟 current 一样" if manifest.get(c) == current_manifest.get(c) else "跟 current 不同"
+        print("  ", c, manifest[c]["sha256"][:16], mark)
     print("MANIFEST sha256", freeze.digest(new / "MANIFEST.json"))
 
 
