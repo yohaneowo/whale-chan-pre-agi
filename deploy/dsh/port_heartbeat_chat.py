@@ -14,8 +14,10 @@
 用法：
   python3 port_heartbeat_chat.py stage <旧 release 目录> <新目录> <仓库根目录>
       只做一份复本（沙盒与重现脚本用，不写 MANIFEST）。
-  python3 port_heartbeat_chat.py release <新 release 名字> <仓库根目录>
-      照 freeze.py 的规矩从 current 做出真正的 release（MANIFEST、唯读），核对只差这几个档。不会切换过去。
+  python3 port_heartbeat_chat.py release <新 release 名字> <仓库根目录> [基准 release 名字]
+      照 freeze.py 的规矩做出真正的 release（MANIFEST、唯读），核对只差这几个档。不会切换过去。
+      基准预设是 current；current 已经是移植过的版本（例如 …-hb1203）时，要指定没移植过的那一版
+      （…-lock1129b-l74a），脚本一样从它整个重做（换掉的档以仓库这一版为准）。
 """
 
 import hashlib
@@ -132,30 +134,38 @@ TRANSPORT = """  send: (channelId, text, signal) => rest.createMessage(channelId
     { kind: "heartbeat", plugin: "heartbeat", form: "snapshot", sections: [{ name: "heartbeat", text: "expression" }] }),
   turn: (target, prompt, signal, deadlineMs) => (target.ownerId ? ownerBridge : bridge)
     .heartbeatTurn(target.channelId, target.sessionId, prompt, signal, deadlineMs),
-  say: async (target, text, signal) => {
+  // #1：她标了「回覆」而且接的是群聊素材时，replyTo 是那则讯息：用 Discord 的回覆掛在那则下面（严格参照，
+  // 那则已经被删就整句不送、当成撤回；不通知对方：allowed_mentions 不解析任何提及、replied_user 关掉）。
+  say: async (target, text, signal, { replyTo } = {}) => {
     if (target.ownerId) {
       const shown = redactSecrets(text);
       const sent = await rest.createMessage(target.channelId, shown, undefined, signal);
       participation.recordReply(target.channelId, shown, sent.id);
       return sent && { ...sent, shown };
     }
+    const reference = /^\d{16,22}$/u.test(String(replyTo ?? "")) ? String(replyTo) : undefined;
     const prepared = await prepareGroupReply(text);
     // 准备贴图的时候有人说话：不送（Codex 第 1 轮）。
     if (signal?.aborted) return undefined;
     let sent;
-    if (prepared.text.trim()) sent = await rest.createMessage(target.channelId, prepared.text, undefined, signal);
+    if (prepared.text.trim()) sent = await rest.request("POST", `/channels/${target.channelId}/messages`, {
+      content: prepared.text,
+      allowed_mentions: { parse: [], replied_user: false },
+      ...(reference ? { message_reference: { message_id: reference, channel_id: target.channelId, fail_if_not_exists: true } } : {}),
+    }, undefined, signal);
     if (prepared.files.length && !signal?.aborted) try {
-      // 带图的也接上中止讯号（有讯号就只试一次、不因 429 重试）（Codex 第 2 轮）。
+      // 带图的也接上中止讯号（有讯号就只试一次、不因 429 重试）（Codex 第 2 轮）。只有贴图没有字时，回覆掛在贴图那则上。
       const withFiles = await rest.createMessageWithFiles.call(
         { request: (method, path, body, form) => rest.request(method, path, body, form, signal) },
-        target.channelId, "", prepared.files);
+        target.channelId, "", prepared.files, sent ? undefined : reference);
       sent ??= withFiles;
     } catch (error) {
       if (!sent) throw error;
     }
-    if (sent) participation.recordReply(target.channelId, prepared.text || text, sent.id);
+    // 频道纪录记下她掛在哪一则下面（插话判断看到的是「你（回覆 #編號 某人）：…」）；不改她在跟谁聊（不传对象）。
+    if (sent) participation.recordReply(target.channelId, prepared.text || text, sent.id, undefined, reference);
     // 回传实际送出的字（换掉贴图标记后的；只有贴图就是空的），回放只放这个（Codex 第 1、2 轮）。
-    return sent && { ...sent, shown: prepared.text.trim() };
+    return sent && { ...sent, shown: prepared.text.trim(), ...(reference ? { replyTo: reference } : {}) };
   },
 };"""
 
@@ -235,12 +245,16 @@ def stage(old, new, repo):
     return sorted(texts)
 
 
-def release(name, repo):
+def release(name, repo, base=None):
     sys.path.insert(0, str(ROOT / "tools"))
     import freeze
     if not freeze.re.fullmatch(r"[a-z0-9-]{3,72}", name):
         raise Mismatch("名字不合 freeze.py 的规矩（小写、数字、-，3～72 字）")
     current = os.readlink(ROOT / "current")
+    if base is not None:
+        if not freeze.re.fullmatch(r"[a-z0-9-]{3,72}", base):
+            raise Mismatch("基准 release 名字不合规矩")
+        current = f"releases/{base}"
     old = ROOT / current
     new = ROOT / "releases" / name
     if new.exists():
@@ -284,8 +298,8 @@ def main(argv):
         if args[:1] == ["stage"] and len(args) == 4:
             for rel in stage(args[1], args[2], args[3]):
                 print("改了", rel)
-        elif args[:1] == ["release"] and len(args) == 3:
-            release(args[1], args[2])
+        elif args[:1] == ["release"] and len(args) in (3, 4):
+            release(args[1], args[2], *args[3:])
         else:
             print(__doc__)
             return 2

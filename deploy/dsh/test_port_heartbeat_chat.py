@@ -58,7 +58,9 @@ class PortHeartbeatChat(unittest.TestCase):
         plugin = (new / ph.PLUGIN / "index.js").read_text(encoding="utf-8")
         self.assertIn("async heartbeatTurn(", plugin)
         self.assertIn("historyView.heartbeat.begin(", plugin)
-        self.assertIn("say: async (target, text, signal)", plugin)
+        self.assertIn("say: async (target, text, signal, { replyTo } = {})", plugin)
+        self.assertIn("replied_user: false", plugin)
+        self.assertIn("fail_if_not_exists: true", plugin)
         self.assertIn("said: (target) =>", plugin)
         for rel, (source, _sha) in ph.REPLACED.items():
             self.assertEqual((new / rel).read_bytes(), (REPO / source).read_bytes(), rel)

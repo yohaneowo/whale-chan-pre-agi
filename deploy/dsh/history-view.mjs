@@ -98,7 +98,8 @@ async function replay(material,target,signal,liveId,recent=false) {
 		const current=await authority.source(target,id,signal,principals,rows);
 		if (!current) return null;
 		const native=messageOf(event);
-		return {id,seq:event.seq,attachments:current.attachments,images:current.images,message:{id:native.id,role:'user',source:native.source,
+		return {id,seq:event.seq,attachments:current.attachments,images:current.images,name:current.name,
+			at:Number.isFinite(current.at)?current.at:snowflakeTime(id),message:{id:native.id,role:'user',source:native.source,
 			content:[{type:'text',text:replayText(current,native,id===liveId)}]}};
 	};
 	const proven=[];
@@ -189,7 +190,10 @@ async function project(metadata,options,target) {
 	let said;
 	try { said=await authority.said?.(target) ?? []; } catch { said=[]; }
 	const heard=new Map(said.filter(row=>Date.now()-row.at<=REPLAY_MAX_AGE_MS && typeof row.text==='string' && row.text.trim())
-		.map(row=>[row.prompt,row.text.trim()]));
+		.map(row=>[row.prompt,{text:row.text.trim(),replyTo:row.replyTo}]));
+	// #1：心跳那句用 Discord 回覆掛在某则下面时，回放在那句前面注明掛在谁哪一则下面（只认这次回放里核对过的那则；
+	// 看不到的就不提），之后她才知道那句是在回谁。那则本身不会再接上这句（帐本里心跳送的回覆不算「当时的回答」）。
+	const replied=new Map([...bySeq.values()].map(row=>[row.id,row]));
 	const result=system?[system]:[];
 	const guide=source ? await authority.guide(target,source.discordMessageId) : '';
 	if (guide) result.push({id:'verified-tool-guide-'+liveDiscord.seq,role:'user',source:{kind:'runtime-context'},
@@ -215,7 +219,11 @@ async function project(metadata,options,target) {
 			if (event.seq<start && replies.has(event.seq)) result.push(replies.get(event.seq));
 		} else if (event.seq<start && event.type==='user/message' && heard.has(messageOf(event)?.id)) {
 			const shape=replyShape(session,whole,event.seq,start);
-			if (shape) result.push({...shape,id:'verified-heartbeat-'+event.seq,content:[{type:'text',text:heard.get(messageOf(event).id)}]});
+			const line=heard.get(messageOf(event).id);
+			const quoted=line.replyTo && replied.get(line.replyTo);
+			if (shape && quoted) result.push({id:'verified-heartbeat-reply-'+event.seq,role:'user',source:{kind:'runtime-context'},
+				content:[{type:'text',text:`（你下面這句是用 Discord 回覆掛在${quoted.name ? ' '+quoted.name+' ' : ''}${replayStamp(quoted.at)} 那則訊息下面。）`}]});
+			if (shape) result.push({...shape,id:'verified-heartbeat-'+event.seq,content:[{type:'text',text:line.text}]});
 		} else if (event.seq>start && !origin(event) && current(event)) {
 			const message=derivedWithoutCursor(session,event);
 			if (message) { result.push(message); currentInput=true; }

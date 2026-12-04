@@ -273,3 +273,43 @@ test('#1 压缩摘要：只收群友的原讯息，心跳的提示与她的心�
 	);
 	assert.equal(shown.at(-1), '請摘要');
 });
+
+test('#1 心跳那句掛了回覆：之后的回放在那句前面注明掛在谁哪一则下面；那则看不到（超过时限）就不提', async () => {
+	archived = new Map();
+	const events = [
+		...baseEvents(),
+		assistant(3, '信天翁那種滑翔我也好喜歡。'),
+		{ type: 'turn/end', data: { turn: 3 } },
+		{ type: 'turn/start', data: { turn: 4 } },
+		discordUser(later, '接'),
+	];
+	const live = [events.at(-1).data.message];
+	said = [
+		{
+			prompt: 'hb-1',
+			text: '信天翁那種滑翔我也好喜歡。',
+			at: now - 20 * 60_000,
+			replyTo: asked,
+		},
+	];
+	let shown = (await project(sessionOf(events), 4, live)).messages.map(
+		(m) => m.role + ':' + textOf(m),
+	);
+	const line = shown.indexOf('assistant:信天翁那種滑翔我也好喜歡。');
+	assert.ok(line > 0, JSON.stringify(shown));
+	assert.match(
+		shown[line - 1],
+		/^user:（你下面這句是用 Discord 回覆掛在 甲 \d\d\/\d\d\s\d\d:\d\d 那則訊息下面。）$/,
+	);
+	// 那句只出现一次（不会又接在被回覆的那则后面）。
+	assert.equal(
+		shown.filter((entry) => entry.includes('信天翁那種滑翔')).length,
+		1,
+	);
+	said = [{ ...said[0], replyTo: old }];
+	shown = (await project(sessionOf(events), 4, live)).messages.map(
+		(m) => m.role + ':' + textOf(m),
+	);
+	assert.ok(!shown.some((entry) => entry.includes('回覆掛在')));
+	assert.ok(shown.includes('assistant:信天翁那種滑翔我也好喜歡。'));
+});

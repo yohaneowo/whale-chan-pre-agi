@@ -208,8 +208,34 @@ export class HeartbeatChat {
 				signal,
 				botId,
 			);
-			if (material) picked.push(material);
+			if (material)
+				picked.push({ ...material, after: this.after(rows, target, row.id) });
 		}
 		return picked;
+	}
+
+	// 这则之后这个频道又有几则讯息、几个人说话（#1：给她判断要不要用 Discord 回覆掛在那则下面；
+	// 程式只给事实，不替她决定）。照帐本算：删掉的不算，改过的不重复算，别的 bot 也算（大家一样看得到）。
+	after(rows, target, id) {
+		const later = new Map();
+		for (const row of rows) {
+			if (row.channel_id !== target.channelId || !DISCORD_ID.test(row.id ?? ''))
+				continue;
+			if (row.kind === 'delete') later.delete(row.id);
+			else if (row.kind === 'message' && newer(row.id, id))
+				later.set(row.id, row.author_id);
+		}
+		return {
+			messages: later.size,
+			speakers: new Set([...later.values()].filter(Boolean)).size,
+		};
+	}
+}
+
+function newer(id, than) {
+	try {
+		return BigInt(id) > BigInt(than);
+	} catch {
+		return false;
 	}
 }
