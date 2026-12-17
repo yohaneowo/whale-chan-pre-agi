@@ -631,7 +631,7 @@ test('#1 她在帐本里的回答（重启后回放用）：只拿这个频道�
 				rows.filter((entry) => !since || Date.parse(entry.t) >= since),
 		};
 		assert.deepEqual(
-			[...adapter.replies(target, [asked.id], BOT)],
+			[...adapter.replies(target, [asked.id], BOT, NOW)],
 			[[asked.id, '企鵝！']],
 		);
 	} finally {
@@ -761,38 +761,46 @@ test('#1 素材包：把群聊素材之后的情形写给她（不替她决定�
 	);
 	assert.match(text, /「\[c1 回覆\]」/);
 	assert.match(text, /不會通知對方/);
-	assert.match(text, /這一行不會送出去/);
+	assert.match(
+		text,
+		/這一行只寫標記、寫完就換行，不會送出去；第二行開始才是你要說的話/,
+	);
 	// 程式不给门槛（不写「几则以上就掛」）。
 	assert.doesNotMatch(text, /則以上/);
 });
 
-test('#1 她标的素材：认各种写法；标记一律拿掉不送出；没标、编号不存在、不是群聊素材都不掛回覆', () => {
+test('#1 她标的素材：只认实体第一行、整行就是写法完全正确的标记；拿掉这一行，第二行起是她说的话', () => {
+	const CR = String.fromCharCode(13);
 	const cases = [
 		['[c1 回覆]\n對啊我也想去', 'c1', true, '對啊我也想去'],
 		['[c1]\n對啊', 'c1', false, '對啊'],
-		['［c1 回覆］對啊', 'c1', true, '對啊'],
-		['[回覆 #c1] 對啊', 'c1', true, '對啊'],
-		['[c1 不回覆]\n好', 'c1', false, '好'],
-		['[素材 c1，回覆]\n嗯', 'c1', true, '嗯'],
 		['[t2]\n米哈遊那些我沒什麼感覺', 't2', false, '米哈遊那些我沒什麼感覺'],
+		['[n3]\n想起來了', 'n3', false, '想起來了'],
+		['[p1]\n還沒畫完啦', 'p1', false, '還沒畫完啦'],
 		['[無]\n今天好冷', null, false, '今天好冷'],
+		// 全形括号、【】：左右同一对就认。
+		['［c1 回覆］\n對啊', 'c1', true, '對啊'],
+		['【c1】\n對啊', 'c1', false, '對啊'],
+		['［無］\n今天好冷', null, false, '今天好冷'],
+		// 行首行尾的半形／全形空白、Windows 换行都容忍。
+		['  [c1 回覆] \t\n對啊', 'c1', true, '對啊'],
+		['　[c1]　\n對啊', 'c1', false, '對啊'],
+		[`[c1]${CR}\n對啊`, 'c1', false, '對啊'],
+		// 第二行起的换行照留。
+		['[c1]\n對啊\n下一行', 'c1', false, '對啊\n下一行'],
+		// 编号写法对、但编号不存在（c10）：照样拿掉这一行（掛不掛由 heartbeatReplyTo 核对，见下面）。
+		['[c10 回覆]\n對啊', 'c10', true, '對啊'],
+		// 两个标记：只认第一行那个，第二行的原样当她说的话（不掛、不清）。
+		['[c1]\n[c2 回覆]\n對啊', 'c1', false, '[c2 回覆]\n對啊'],
 	];
 	for (const [raw, key, reply, text] of cases)
 		assert.deepEqual(heartbeatSpoken(raw), { text, tag: { key, reply } }, raw);
-	assert.deepEqual(heartbeatSpoken('[無]\n本輪沉默'), {
+	// 只有标记没有正文：不送。标记＋本輪沉默：不送。
+	for (const raw of ['[c1 回覆]', '[c1]\n', '[無]\n\n', '[無]\n本輪沉默'])
+		assert.equal(heartbeatSpoken(raw).silent, true, raw);
+	assert.deepEqual(heartbeatSpoken('[c1 回覆]'), {
 		silent: true,
-		tag: { key: null, reply: false },
-	});
-	// 夹在句子中间的标记、一般聊天的回覆标记也拿掉；只认最前面那个。
-	assert.deepEqual(heartbeatSpoken('好啊 [c1] 我也是'), {
-		text: '好啊 我也是',
-	});
-	assert.deepEqual(heartbeatSpoken('[回覆 #4821] 嗨'), { text: '嗨' });
-	assert.deepEqual(heartbeatSpoken('沒標的話'), { text: '沒標的話' });
-	// 编号写成两位数：写法对，但编号不存在（下面 heartbeatReplyTo 不掛）。
-	assert.deepEqual(heartbeatSpoken('[c10 回覆]\n對啊'), {
-		text: '對啊',
-		tag: { key: 'c10', reply: true },
+		tag: { key: 'c1', reply: true },
 	});
 
 	const materials = [
@@ -832,37 +840,71 @@ test('#1 她标的素材：认各种写法；标记一律拿掉不送出；没�
 	assert.equal(taggedMaterial({ key: 't2' }, materials), materials[1]);
 });
 
-test('#1 审查第 1 轮：写坏的标记（全形、跨行、括号里跟着正文、没收尾、没括号）不算她的回报，标记拿掉、正文和换行留着', () => {
-	const cases = [
-		// 全形英数
-		['［ｃ１ 回覆］對啊', '對啊'],
-		['［ｃ１ 回覆］\n對啊\n下一行', '對啊\n下一行'],
-		['[c１ 回覆]\n對啊', '對啊'],
-		['好啊［ｃ２］我也是', '好啊 我也是'],
-		// 跨行
-		['[c1\n回覆]\n對啊', '對啊'],
-		['[c1\n回覆] 對啊', '對啊'],
-		// 旧式回覆写法的括号里跟着正文：正文留着
-		['[回覆 #c1 對啊我也想去]', '對啊我也想去'],
-		['[回覆 #4821 嗨嗨]', '嗨嗨'],
-		['[c1 回覆 對啊]', '對啊'],
-		// 没收尾
-		['[c1 回覆\n對啊', '對啊'],
-		['[c1 回覆\n對啊 :)', '對啊 :)'],
-		['[c1 回覆)\n對啊', '對啊'],
-		// 圆括号、整行只有编号
-		['(c1 回覆)\n對啊', '對啊'],
-		['（ｃ１）\n對啊', '對啊'],
-		['c1 回覆\n對啊', '對啊'],
-	];
-	for (const [raw, text] of cases)
-		assert.deepEqual(heartbeatSpoken(raw), { text }, raw);
+// 审查第 1、2 轮列过的写法（加上同类的）：都不是「完全正确」的标记，一个字都不删、整段原样当她说的话（不掛回覆）。
+// 代价：她把标记写坏时，群友会看到那几个字（主人：宁可多出一点怪字，也不要吞掉她该说的话）。
+const NOT_TAGS = [
+	// 第 2 轮第 1 项：像标记的正常说话
+	'[C1 駕照]這張還沒考到',
+	'[N95 口罩] 我出門會帶一個',
+	'N95',
+	'(N95)',
+	'(C1 駕照)很難考',
+	'我覺得[無聊]',
+	'[笑] 好啦',
+	// 第 2 轮第 2 项：括号里跟着正文、旧式与变体的回覆写法
+	'[無 我剛醒]',
+	'[回覆：c1]\n我也想去',
+	'[回覆 #編號]\n我也想去',
+	'[回覆 #4821 我也想去（週五可以）]',
+	'[回覆 #4821] 嗨',
+	'[回覆 #c1] 對啊',
+	'[回覆 #c1 對啊我也想去]',
+	'[c1 回覆 對啊]',
+	'[素材 c1，回覆]\n嗯',
+	'[c1 不回覆]\n好',
+	// 第 2 轮第 3 项：括号不成对、大小写、前面有空行
+	'[c1 回覆】\n我也想去',
+	'［C1 回覆]\n我也想去',
+	'[C1 回覆]\n我也想去',
+	'\n[c1 回覆]\n我也想去',
+	'   \n[c1 回覆]\n我也想去',
+	// 第 1 轮：全形英数、跨行、没收尾、圆括号、没括号
+	'［ｃ１ 回覆］對啊',
+	'［ｃ１ 回覆］\n對啊',
+	'[c１ 回覆]\n對啊',
+	'[c1\n回覆]\n對啊',
+	'[c1 回覆\n對啊',
+	'[c1 回覆)\n對啊',
+	'(c1 回覆)\n對啊',
+	'（ｃ１）\n對啊',
+	'c1 回覆\n對啊',
+	// 标记跟正文同一行、标记在第二行、夹在句子中间
+	'[c1 回覆]對啊',
+	'[c1] 對啊',
+	'［c1 回覆］對啊',
+	'對啊\n[c1 回覆]',
+	'好啊 [c1] 我也是',
+	// 空白、写法稍微不一样
+	'[c1  回覆]\n對啊',
+	'[ c1 ]\n對啊',
+	'[c1回覆]\n對啊',
+	'[c1 回复]\n對啊',
+	'[无]\n對啊',
+];
+
+test('#1 审查第 1、2 轮列过的写法：不是完全正确的标记就一个字都不删，整段原样当她说的话', () => {
+	for (const raw of NOT_TAGS) {
+		const text = raw
+			.split('\n')
+			.map((line) => line.trim())
+			.filter(Boolean)
+			.join('\n');
+		assert.deepEqual(heartbeatSpoken(raw), { text }, JSON.stringify(raw));
+	}
+	// 标记写坏、后面是本輪沉默：本輪沉默那一行照旧拿掉（解析不变），写坏的标记原样送出。
 	assert.deepEqual(heartbeatSpoken('［ｃ１ 回覆］\n本輪沉默'), {
-		silent: true,
+		text: '［ｃ１ 回覆］',
 	});
-	// 不是标记的括号不动。
-	for (const raw of ['我覺得[無聊]', '(C1 駕照)很難考', '[笑] 好啦'])
-		assert.deepEqual(heartbeatSpoken(raw), { text: raw }, raw);
 });
 
 function replying(text, extra = {}) {
@@ -904,19 +946,15 @@ test('#1 一拍：她标「[c1 回覆]」就用 Discord 回覆掛在那则下面
 	}
 });
 
-test('#1 一拍：标了素材但没要掛、标的是公开话题、没标、编号不存在：照旧发普通讯息，话照说', async () => {
+test('#1 一拍：标了素材但没要掛、标的是公开话题、没标、编号不存在、標[無]：照旧发普通讯息，标记那一行不送，话照说', async () => {
 	for (const text of [
 		'[c1]\n水母燈光秀聽起來好漂亮',
 		'[t2 回覆]\n水母燈光秀聽起來好漂亮',
 		'水母燈光秀聽起來好漂亮',
 		'[c7 回覆]\n水母燈光秀聽起來好漂亮',
-		'[無]\n水母燈光秀聽起來好漂亮',
-		// 审查第 1 轮：编号不存在、全形、跨行、旧式写法括号里跟着正文——都不掛、标记不送出、正文不吞掉。
 		'[c10 回覆]\n水母燈光秀聽起來好漂亮',
-		'［ｃ１ 回覆］水母燈光秀聽起來好漂亮',
-		'[c1\n回覆]\n水母燈光秀聽起來好漂亮',
-		'[回覆 #c1 水母燈光秀聽起來好漂亮]',
-		'[c1 回覆\n水母燈光秀聽起來好漂亮',
+		'[無]\n水母燈光秀聽起來好漂亮',
+		'【無】\n水母燈光秀聽起來好漂亮',
 	]) {
 		const { adapter, calls, options, cleanup } = replying(text);
 		try {
@@ -928,6 +966,75 @@ test('#1 一拍：标了素材但没要掛、标的是公开话题、没标、�
 				text,
 			);
 			assert.equal(adapter.said(target)[0].replyTo, undefined, text);
+		} finally {
+			cleanup();
+		}
+	}
+});
+
+test('#1 一拍：全形括号、【】、行首行尾空白的完全正确标记也掛回覆', async () => {
+	for (const text of [
+		'［c1 回覆］\n水母燈光秀聽起來好漂亮',
+		'【c1 回覆】\n水母燈光秀聽起來好漂亮',
+		' [c1 回覆]　\n水母燈光秀聽起來好漂亮',
+	]) {
+		const { adapter, calls, options, cleanup } = replying(text);
+		try {
+			assert.equal(
+				await adapter.drainBeat(options),
+				'discord-reply-sent',
+				text,
+			);
+			assert.deepEqual(
+				calls.sayOptions,
+				[{ replyTo: snowflake(NOW - HOUR) }],
+				text,
+			);
+			assert.deepEqual(
+				calls.said.map((row) => row.text),
+				['水母燈光秀聽起來好漂亮'],
+				text,
+			);
+		} finally {
+			cleanup();
+		}
+	}
+});
+
+test('#1 一拍：审查第 1、2 轮列过的写坏写法——整段原样当普通讯息送出、不掛回覆；只有标记不送', async () => {
+	for (const raw of NOT_TAGS) {
+		const expected = raw
+			.split('\n')
+			.map((line) => line.trim())
+			.filter(Boolean)
+			.join('\n');
+		const { adapter, calls, options, cleanup } = replying(raw);
+		try {
+			assert.equal(
+				await adapter.drainBeat(options),
+				'discord-sent',
+				JSON.stringify(raw),
+			);
+			assert.deepEqual(calls.sayOptions, [undefined], JSON.stringify(raw));
+			assert.deepEqual(
+				calls.said.map((row) => row.text),
+				[expected],
+				JSON.stringify(raw),
+			);
+			assert.equal(
+				adapter.said(target)[0].replyTo,
+				undefined,
+				JSON.stringify(raw),
+			);
+		} finally {
+			cleanup();
+		}
+	}
+	for (const raw of ['[c1 回覆]', '[c1 回覆]\n', '[無]\n本輪沉默']) {
+		const { adapter, calls, options, cleanup } = replying(raw);
+		try {
+			assert.equal(await adapter.drainBeat(options), 'silent', raw);
+			assert.equal(calls.said.length, 0, raw);
 		} finally {
 			cleanup();
 		}
@@ -1004,7 +1111,7 @@ test('#1 心跳掛回覆送出的那句：帐本里虽然挂了回覆，也不�
 		};
 		// 还没记进 heartbeat-said 以前（一般回答）：照旧算她的回答。
 		assert.deepEqual(
-			[...adapter.replies(target, [chat.id], BOT)],
+			[...adapter.replies(target, [chat.id], BOT, NOW)],
 			[[chat.id, '水母燈光秀聽起來好漂亮']],
 		);
 		adapter.recordSaid(
@@ -1015,7 +1122,7 @@ test('#1 心跳掛回覆送出的那句：帐本里虽然挂了回覆，也不�
 			Date.now(),
 			chat.id,
 		);
-		assert.deepEqual([...adapter.replies(target, [chat.id], BOT)], []);
+		assert.deepEqual([...adapter.replies(target, [chat.id], BOT, NOW)], []);
 		assert.equal(adapter.said(target)[0].replyTo, chat.id);
 	} finally {
 		cleanup();

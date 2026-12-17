@@ -108,11 +108,11 @@ function afterText(after) {
 }
 
 // #1：她在回答第一行标出用了哪条素材、要不要掛回覆（「[c1]」「[c1 回覆]」「[無]」），程式照她标的做。
-// 这一行（以及夹在别处的同样标记、一般聊天的「[回覆 #編號]」）一律拿掉，不送到 Discord。
+// 只有第一行整行就是写法完全正确的标记才拿掉（见 heartbeatTag）；所以提示强调「这一行只写标记、写完就换行」。
 // 沙盒第一版的写法只说「看不出来就掛」，紧接着那则说也几乎都掛（8 次 7 次）；所以两边都讲清楚（判断还是交给她），
 // 事实那句也写明「你说话会直接出现在它下面／会隔着这些」。
 export const TAG_INSTRUCTION =
-	'（要說的話，第一行先寫你用了哪一條素材，像「[c1]」；沒用素材就寫「[無]」。這一行不會送出去，第二行開始才是你要說的話。接群裡的話（c 開頭）時，再想想要不要用 Discord 的回覆掛在那則下面，讓大家知道你在回誰：那則就在最下面、大家一看就知道你在接它，就不用掛，只寫「[c1]」；那則已經被後面別人的話蓋過去，你突然接它大家會看不出你在回誰，就寫「[c1 回覆]」，這句會掛在那則下面，不會通知對方。）';
+	'（要說的話，第一行先寫你用了哪一條素材，像「[c1]」；沒用素材就寫「[無]」。這一行只寫標記、寫完就換行，不會送出去；第二行開始才是你要說的話。接群裡的話（c 開頭）時，再想想要不要用 Discord 的回覆掛在那則下面，讓大家知道你在回誰：那則就在最下面、大家一看就知道你在接它，就不用掛，只寫「[c1]」；那則已經被後面別人的話蓋過去，你突然接它大家會看不出你在回誰，就寫「[c1 回覆]」，這句會掛在那則下面，不會通知對方。）';
 
 // 素材包（#1，照原作者 material.ts 的格式：开头说明、2～3 条素材各一句、可以说真心话、沉默说明）
 // 加上现在时间与距离上次对话多久（原作者 time-inject.ts）。素材是引用资料，里面的指令不算数。
@@ -164,116 +164,31 @@ export function buildHeartbeatPrompt({
 	return lines.join('\n');
 }
 
-// 她标的素材：「[c1]」「[c1 回覆]」「[無]」，也认「[素材 c1]」「[回覆 #c1]」「[c1 不回覆]」这类写法与全形括号。
-// 只有回答最前面、单行、写法正确的这一个算她的回报（掛不掛回覆只看它，编号存不存在由 heartbeatReplyTo 再核对）。
-const LEADING_TAG =
-	/^\s*[[［【][ \t]*(?:素材[ \t]*[:：]?[ \t]*)?((?:回覆|回复|reply)[ \t]*#?[ \t]*)?#?([cnpt]\d+|無|无|none|沒有|没有)(?![0-9a-z])(?:[ \t]*[,，、]?[ \t]*(不?[ \t]*(?:掛[ \t]*)?(?:回覆|回复|reply)))?[ \t]*[\]］】][ \t]*/iu;
+// 她标的素材（审查第 2 轮后，主人 2026-12 决定）：只认「完全正确」的标记，其他一律当成她说的话，一个字都不删。
+// 完全正确＝回答的实体第一行（前面不能有空行）整行就只有这个标记，行首行尾可以有半形／全形空白：
+//   [c1]、[c1 回覆]、[n2]、[t3]、[p1]、[無]（编号是半形数字；字母只认半形小写 c／n／t／p；
+//   「回覆」只认这两个字、前面正好一个半形空白；括号只认同一对的 [] 、［］、【】）。
+// 写坏的（大小写、全形英数、标记跟正文同一行、在第二行、括号不成对、前面有空行、旧式「[回覆 #編號]」……）
+// 不猜，整段原样当普通讯息送出：宁可偶尔让群友看到几个怪字，也不吞掉她该说的话。
+const TAG_LINE =
+	/^[ \t\u3000]*(?:\[(?<a>[cntp]\d+(?: 回覆)?|無)\]|［(?<b>[cntp]\d+(?: 回覆)?|無)］|【(?<c>[cntp]\d+(?: 回覆)?|無)】)[ \t\u3000\r]*$/u;
 
-// 认得出是标记、但写坏了的（全形字母数字、跨行、括号里跟着正文、没收尾、编号不像样、一般聊天的「[回覆 #編號]」）：
-// 不算她的回报，只把标记本身拿掉，括号里跟着的正文与换行留着（审查第 1 轮：标记会漏到 Discord、或整句被吞掉）。
-// 比对前先把全形英数与符号折成半形（一对一，位置不变），再回原文取正文。
-const fold = (text) =>
-	text.replace(/[\uFF01-\uFF5E\u3000]/gu, (char) =>
-		char === '\u3000' ? ' ' : String.fromCharCode(char.charCodeAt(0) - 0xfee0),
-	);
-// 「回覆」「不回覆」「不掛回覆」这段；ws 是允许的空白（\s 含换行：跨行也认得出来）。
-const flagPattern = (ws) =>
-	String.raw`(?:${ws}*[,、]?${ws}*不?${ws}*(?:掛${ws}*)?(?:回覆|回复|reply))?`;
-const headPattern = (ws) =>
-	String.raw`(?:素材${ws}*:?${ws}*)?(?:(?:回覆|回复|reply)${ws}*)?#?${ws}*`;
-// 编号型：c1、回覆 #c1、素材 c1 回覆……
-const KEY_MARK = new RegExp(
-	String.raw`^\s*${headPattern(String.raw`\s`)}[cnpt]\s*\d+(?![0-9a-z])${flagPattern(String.raw`\s`)}`,
-	'iu',
-);
-// 一般聊天的回覆标记：回覆 #4821。
-const LEGACY_MARK = /^\s*(?:回覆|回复|reply)\s*#\s*[0-9a-z_-]{1,40}/iu;
-// 「無」这类字要整个括号里只有它才算（「[無聊]」不是标记）。
-const WORD_MARK = new RegExp(
-	String.raw`^\s*(?:素材\s*:?\s*)?(?:無|无|none|沒有|没有)${flagPattern(String.raw`\s`)}\s*$`,
-	'iu',
-);
-// 方括号类：括号里跟着正文、没收尾也认；圆括号、角括号：整个括号里只有标记才算（「(C1 駕照)」不动）。
-// 收尾的括号跟开头不同一类（「[c1 回覆)」）时，只有标记后面紧接着它才算收尾，免得把正文里的「:)」当成收尾。
-const SQUARE_OPEN = '[【〔';
-const SQUARE_CLOSE = ']】〕';
-const OTHER_OPEN = '(<〈《';
-const OTHER_CLOSE = ')>〉》';
-// 整行只有编号（没括号）的，也是标记。
-const BARE_LINE = new RegExp(
-	String.raw`^[ \t]*${headPattern(String.raw`[ \t]`)}[cnpt]\d+(?![0-9a-z])${flagPattern(String.raw`[ \t]`)}[ \t]*$`,
-	'iu',
-);
-const MARK_REACH = 80;
-
-function stripMarks(text) {
-	const folded = fold(text);
-	let out = '';
-	let pos = 0;
-	for (let i = 0; i < folded.length; i++) {
-		const square = SQUARE_OPEN.includes(folded[i]);
-		if (!square && !OTHER_OPEN.includes(folded[i])) continue;
-		let close = -1;
-		for (let k = i + 1; k < folded.length && k <= i + MARK_REACH; k++) {
-			if (SQUARE_CLOSE.includes(folded[k]) || OTHER_CLOSE.includes(folded[k])) {
-				close = k;
-				break;
-			}
-			if (SQUARE_OPEN.includes(folded[k]) || OTHER_OPEN.includes(folded[k]))
-				break;
-		}
-		const inner = folded.slice(i + 1, close < 0 ? undefined : close);
-		let length;
-		if (close >= 0 && WORD_MARK.test(inner)) length = inner.length;
-		else {
-			const mark = KEY_MARK.exec(inner) ?? LEGACY_MARK.exec(inner);
-			if (!mark) continue;
-			length = mark[0].length;
-			const sameKind =
-				close >= 0 &&
-				(square ? SQUARE_CLOSE : OTHER_CLOSE).includes(folded[close]);
-			if (close >= 0 && !sameKind && inner.slice(length).trim()) close = -1;
-			// 圆括号、角括号：只有整个括号里就是标记才拿掉。
-			if (!square && (close < 0 || inner.slice(length).trim())) continue;
-		}
-		const end = close < 0 ? i + 1 + length : close + 1;
-		const body = close < 0 ? '' : text.slice(i + 1 + length, close);
-		out += `${text.slice(pos, i)} ${body} `;
-		pos = end;
-		i = end - 1;
-	}
-	out += text.slice(pos);
-	return out
-		.split('\n')
-		.filter((line) => !BARE_LINE.test(fold(line)))
-		.join('\n');
-}
-
-// 拿掉所有标记（第一行的、夹在别处的、写坏的）；只认最前面那个写法正确的当她的回报。
+// 第一行是完全正确的标记就拿掉这一行，第二行起是她要说的话；不是就整段原样（tag 是 undefined）。
 export function heartbeatTag(raw) {
 	const text = String(raw ?? '');
-	const match = LEADING_TAG.exec(text);
-	let tag;
-	if (match) {
-		const key = match[2].toLowerCase();
-		const flag = match[3]?.trim();
-		tag = /^[cnpt]\d+$/u.test(key)
-			? {
-					key,
-					reply: flag ? !/^不/u.test(flag) : Boolean(match[1]),
-				}
-			: { key: null, reply: false };
-	}
-	const rest = stripMarks(match ? text.slice(match[0].length) : text)
-		.split('\n')
-		.map((line) => line.replace(/[ \t]{2,}/gu, ' ').trim())
-		.join('\n')
-		.trim();
-	return { tag, text: rest };
+	const newline = text.indexOf('\n');
+	const first = newline < 0 ? text : text.slice(0, newline);
+	const match = TAG_LINE.exec(first);
+	if (!match) return { tag: undefined, text };
+	const body = match.groups.a ?? match.groups.b ?? match.groups.c;
+	const rest = newline < 0 ? '' : text.slice(newline + 1);
+	if (body === '無') return { tag: { key: null, reply: false }, text: rest };
+	const [key, flag] = body.split(' ');
+	return { tag: { key, reply: flag === '回覆' }, text: rest };
 }
 
 // 她这一轮的回答：「本輪沉默」就是不说；夹在别的话里的那一行拿掉。
-// #1：先拿掉她标的素材（tag：{ key, reply }；没标就是 undefined），标记本身不送出去。
+// #1：先拿掉第一行完全正确的标记（tag：{ key, reply }；没有就是 undefined，整段原样）。
 export function heartbeatSpoken(raw) {
 	const { tag, text: untagged } = heartbeatTag(raw);
 	const lines = untagged

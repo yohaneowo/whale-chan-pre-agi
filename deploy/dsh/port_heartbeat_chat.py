@@ -305,6 +305,16 @@ def release(name, repo, base=None):
                            f"照做会把它们换回基准的版本：{shown}")
         (tmp / "MANIFEST.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
         freeze.lock_tree(tmp)
+        # 可失败的核对都在改名之前做（审查第 2 轮）：做的这段时间 current 被切换、基准或 current 被动到，
+        # 就停下、不留下正式名称的 release。改名到之后 freeze.py select 那段空档不在这里管（见 heartbeat-in-chat.md）。
+        if freeze.file_manifest(tmp) != manifest:
+            raise Mismatch("新 release 写完以后跟 MANIFEST 对不上")
+        if freeze.file_manifest(old) != old_manifest:
+            raise Mismatch("基准 release 被动到了")
+        if current_link() != current_rel:
+            raise Mismatch(f"做的这段时间 current 从 {current_rel} 换成了 {current_link()}，请确认后重做")
+        if freeze.file_manifest(current) != current_manifest:
+            raise Mismatch("现行 release（current）被动到了")
         tmp.rename(new)
         freeze.fsync_dir(ROOT / "releases")
     except BaseException:
@@ -314,12 +324,6 @@ def release(name, repo, base=None):
                     os.chmod(p, 0o755)
             shutil.rmtree(tmp)
         raise
-    if freeze.file_manifest(new) != json.loads((new / "MANIFEST.json").read_bytes()):
-        raise Mismatch("新 release 写完以后跟 MANIFEST 对不上")
-    if freeze.file_manifest(old) != old_manifest:
-        raise Mismatch("基准 release 被动到了")
-    if freeze.file_manifest(current) != current_manifest:
-        raise Mismatch("现行 release（current）被动到了")
     print("新 release 做好了：", name, "（从基准", BASE_RELEASE, "）")
     print("跟 current（", current_rel, "）比：CHANGED 以外的档都一样")
     for c in changed:

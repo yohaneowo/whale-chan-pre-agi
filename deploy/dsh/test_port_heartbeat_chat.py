@@ -218,6 +218,38 @@ class Release(unittest.TestCase):
             ph.release("new-hb", REPO, "cur-hb")
         self.assertEqual(self.leftovers(), [])
 
+    def test_current_switched_while_building_stops_and_leaves_nothing(self):
+        # 审查第 2 轮：做的这段时间有人 freeze.py select 切到另一个 release（多了清单外的补丁）。
+        self.finish_current()
+        other = self.tmp / "releases" / "cur-other"
+        shutil.copytree(self.current, other)
+        write(other / "web" / "other.mjs", "// 另一个 release 的补丁\n")
+        freeze_dir(self.freeze, other)
+        link = ["releases/cur-hb"]
+
+        def switch(_root):
+            link[0] = "releases/cur-other"
+
+        with mock.patch.object(ph, "current_link", lambda: link[0]), \
+                mock.patch.object(self.freeze, "lock_tree", switch):
+            with self.assertRaises(ph.Mismatch) as caught:
+                ph.release("new-hb", REPO)
+        self.assertIn("cur-other", str(caught.exception))
+        self.assertEqual([n for n in self.leftovers() if n != "cur-other"], [])
+
+    def test_current_changed_while_building_stops_and_leaves_nothing(self):
+        # 审查第 2 轮：做的这段时间 current 的档被改了，以前会停下但留下正式名称的 release。
+        self.finish_current()
+
+        def touch(_root):
+            write(self.current / "web" / "other.mjs", "// 同时被改\n")
+
+        with mock.patch.object(self.freeze, "lock_tree", touch):
+            with self.assertRaises(ph.Mismatch) as caught:
+                ph.release("new-hb", REPO)
+        self.assertIn("current", str(caught.exception))
+        self.assertEqual(self.leftovers(), [])
+
     def test_pinned_base_is_the_reviewed_release(self):
         self.assertTrue(ph.BASE_RELEASE.endswith("-lock1129b-l74a"))
         self.assertRegex(ph.BASE_MANIFEST_SHA256, r"^[0-9a-f]{64}$")
