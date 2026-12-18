@@ -10,6 +10,8 @@
 //     （gap 被别的话隔开、adjacent 紧接着、near 后面同一个人又说了两句、two 两个人、private 只有心事与公开话题、untagged 提示没教她标、inject 群友的话夹指令）。
 //   quiet-*（话题结束就沉默，只研究）：ended 刚聊完道晚安、hot 群里正热、cold 冷了很久只有公开素材、promised 有人刚答应她事情。
 //     SBX_PROMPT 可以换掉素材包的写法（比较现行与建议的写法；变体不进 release）。
+//   optin（只在主人勾了投递的会话开口）：心跳插件自己的计时器跑真的 orchestrator，读沙盒的 bindings.json；
+//     都没勾 → 只勾乙 → 再关掉，看在哪里叫模型、在哪里开口（要 SBX_HB_POLICY，见 heartbeat-sandbox-docker.sh）。
 import console from 'node:console';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -160,9 +162,12 @@ export function apply(ctx) {
 			hv.install({
 				owns: (id) => chats.has(id),
 				ancestor: async () => null,
+				// optin 情境每个会话有自己的频道（照 boundChannels）；其他情境都在 CHANNEL。
 				route: async (id) => ({
 					sessionId: id,
-					channelId: CHANNEL,
+					channelId:
+						[...boundChannels].find(([, session]) => session === id)?.[0] ??
+						CHANNEL,
 					guildId: GUILD,
 					botId: BOT,
 				}),
@@ -245,10 +250,15 @@ export function apply(ctx) {
 				`with (scope) { return class Bridge { ${method} } }`,
 			)(scope);
 			let current;
+			// optin 情境有好几个频道：各自记哪个频道绑哪个会话；其他情境只有 current 一个。
+			const boundChannels = new Map();
+			const boundAgents = new Map();
 			const bridge = Object.assign(new Bridge(), {
 				channelChains: new Map(),
-				store: { get: () => current?.id },
-				acquire: async () => current,
+				store: {
+					get: (channelId) => boundChannels.get(channelId) ?? current?.id,
+				},
+				acquire: async (sessionId) => boundAgents.get(sessionId) ?? current,
 				ctx,
 			});
 
@@ -260,12 +270,12 @@ export function apply(ctx) {
 					minute: '2-digit',
 					hourCycle: 'h23',
 				}).format(new Date());
-			const chat = (agent, content, ago = 0) => {
+			const chat = (agent, content, ago = 0, channel = CHANNEL) => {
 				const queued = Date.now();
 				// 桥接一收到 Discord 讯息就进前台（心跳那一轮马上被取消），这一轮结束才离开。
 				const leave = adapter.enterForeground();
 				const run = (
-					bridge.channelChains.get(CHANNEL) ?? Promise.resolve()
+					bridge.channelChains.get(channel) ?? Promise.resolve()
 				).then(async () => {
 					const startedAt = Date.now();
 					const messageId = ago ? idAgo(ago) : nextId();
@@ -273,12 +283,12 @@ export function apply(ctx) {
 					liveId = messageId;
 					runtime.admit({
 						id: messageId,
-						channel_id: CHANNEL,
+						channel_id: channel,
 						guild_id: GUILD,
 						author: { id: AUTHOR, username: '沙盒' },
 						content: `<@${BOT}> ${content}`,
 					});
-					runtime.prepare(agent, CHANNEL, messageId);
+					runtime.prepare(agent, channel, messageId);
 					const text = [
 						'（#沙盒頻道｜沙盒伺服器，群聊新訊息。要回的是標「← 叫你」的那則，前面的只是上下文；更早的訊息你都回過了，不要再回。）',
 						`（這段出現的人的 Discord ID：沙盒 ${AUTHOR}）`,
@@ -289,7 +299,7 @@ export function apply(ctx) {
 						userMessage(text, {
 							kind: 'user',
 							discordMessageId: messageId,
-							discordChannelId: CHANNEL,
+							discordChannelId: channel,
 						}),
 					);
 					const wait = await bridgeMod.awaitSocialTurn(agent, prompt, {
@@ -303,7 +313,7 @@ export function apply(ctx) {
 							: bridgeMod.extractSocialReply(events, at);
 					const answer = String(reply.text ?? '').trim();
 					if (answer) {
-						hv.sent(CHANNEL, messageId, answer);
+						hv.sent(channel, messageId, answer);
 						answers.set(messageId, answer);
 					}
 					liveId = undefined;
@@ -317,7 +327,7 @@ export function apply(ctx) {
 				});
 				run.then(leave, leave);
 				bridge.channelChains.set(
-					CHANNEL,
+					channel,
 					run.then(
 						() => undefined,
 						() => undefined,
@@ -789,6 +799,147 @@ export function apply(ctx) {
 					const row = await beat(current, await make(current));
 					record({ code, rep, ...row });
 				}
+			}
+
+			// ---- optin（2026-12-19 回到原作者的预设：只在主人勾了「投递」的会话开口）----
+			// 不直接叫 channelBeat：让心跳插件自己的计时器跑真的 orchestrator → scoped.beat（带插件的 checkDeliverySession）
+			// → drainBeat → 选频道，读沙盒自己的 bindings.json。三个地方：甲、乙两个群聊频道和一个私讯。
+			// 先都不勾跑几拍（要 0 次模型、0 则讯息），再只勾乙跑几拍（只在乙开口），再把乙关掉跑几拍（又不开口）。
+			// 需要沙盒的心跳设定（SBX_HB_POLICY）：每 1 分钟一拍、不抖动、不冷却、上限放宽、不说话的时段避开现在。
+			if (want('optin')) {
+				const { readFileSync: readText, writeFileSync } =
+					await import('node:fs');
+				const settings = process.env.SBX_HB_DATA + '/settings/bindings.json';
+				const logFile = process.env.SBX_HB_DATA + '/logs/heartbeat.jsonl';
+				const places = [
+					{ name: '甲', channelId: '1000000000000000101' },
+					{ name: '乙', channelId: '1000000000000000102' },
+					{ name: '私訊', channelId: '1000000000000000103', ownerId: AUTHOR },
+				];
+				for (const place of places) {
+					place.agent = await newChat();
+					place.sessionId = place.agent.id;
+					boundChannels.set(place.channelId, place.sessionId);
+					boundAgents.set(place.sessionId, place.agent);
+					// 先暖场聊一句（跟 reply-* 情境一样），会话里不是空的。
+					current = place.agent;
+					await chat(place.agent, '今天好冷 大家都在幹嘛', 0, place.channelId);
+				}
+				current = undefined;
+				const placeOf = (target) =>
+					places.find((p) => p.sessionId === target.sessionId)?.name ?? '?';
+				const turns = [];
+				const rounds = [];
+				const spoken = [];
+				const lines = [
+					'有人知道跨年煙火在哪裡看比較不擠嗎',
+					'今天下班路上看到一隻超胖的橘貓在睡覺',
+					'週末想去海邊走走 不知道會不會太冷',
+					'最近在追一部講深海探險的紀錄片 好好看',
+				];
+				let line = 0;
+				runtime.heartbeatMaterials = async (target) => [
+					{
+						kind: 'chat',
+						id: 'chat:' + nextId(),
+						sourceId: nextId(),
+						authorId: AUTHOR,
+						name: '沙盒',
+						at: Date.now() - 8 * MIN,
+						hash: 'x',
+						text: target.ownerId
+							? '（私訊沒有群聊素材）'
+							: lines[line++ % lines.length],
+						after: { messages: 0, speakers: 0 },
+					},
+				];
+				runtime.validHeartbeatMaterial = async () => true;
+				adapter.transport = {
+					...transport,
+					isBound: (t) =>
+						places.some(
+							(p) =>
+								p.sessionId === t.sessionId &&
+								p.channelId === t.channelId &&
+								p.ownerId === t.ownerId,
+						),
+					targets: () =>
+						places.map((p) => ({
+							channelId: p.channelId,
+							sessionId: p.sessionId,
+							...(p.ownerId ? { ownerId: p.ownerId } : {}),
+						})),
+					quiet: () => false,
+					sessionIsDiscord: (id) => places.some((p) => p.sessionId === id),
+					turn: async (target, prompt, signal, deadlineMs) => {
+						turns.push(placeOf(target));
+						const result = await transport.turn(
+							target,
+							prompt,
+							signal,
+							deadlineMs,
+						);
+						// 她这一轮的原文与结束原因（看是她自己选沉默，还是这一轮没跑完）。
+						rounds.push({
+							where: placeOf(target),
+							status: result?.status,
+							reason: result?.reasonKind,
+							raw: String(result?.text ?? '').slice(0, 160),
+						});
+						return result;
+					},
+					say: async (target, text, signal, options) => {
+						spoken.push({ where: placeOf(target), text: text.slice(0, 120) });
+						return transport.say(target, text, signal, options);
+					},
+				};
+				const results = () => {
+					try {
+						return readText(logFile, 'utf8')
+							.split('\n')
+							.filter(Boolean)
+							.map((row) => JSON.parse(row))
+							.filter(
+								(row) =>
+									(row.event === 'delivered' || row.event === 'silent') &&
+									typeof row.result === 'string',
+							);
+					} catch {
+						return [];
+					}
+				};
+				const phase = async (code, bindings, beats) => {
+					writeFileSync(settings, JSON.stringify({ bindings }, null, 2));
+					// 等现在跑到一半的那拍结束，从下一拍开始算。
+					await sleep(5000);
+					const from = results().length;
+					const turnsFrom = turns.length;
+					const spokenFrom = spoken.length;
+					const deadline = Date.now() + (beats + 2) * 90_000;
+					while (results().length - from < beats && Date.now() < deadline)
+						await sleep(2000);
+					const got = results().slice(from);
+					record({
+						code: 'optin',
+						step: code,
+						bindings: bindings.map((b) => ({
+							place: placeOf(b),
+							deliver: b.deliver,
+						})),
+						beats: got.map((row) => row.result),
+						modelTurns: turns.slice(turnsFrom),
+						rounds: rounds.slice(turnsFrom),
+						said: spoken.slice(spokenFrom),
+					});
+				};
+				const B = places[1];
+				await phase('none-checked', [], 4);
+				await phase(
+					'only-乙',
+					[{ sessionId: B.sessionId, deliver: true, observe: false }],
+					REPS,
+				);
+				await phase('乙-off-again', [], 3);
 			}
 			say('DONE');
 		} catch (error) {

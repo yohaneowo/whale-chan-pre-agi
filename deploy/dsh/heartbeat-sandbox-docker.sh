@@ -10,6 +10,8 @@
 #   doppler run -p <专案> -c dev --only-secrets OPENCODE_GO_API_KEY -- \
 #     bash heartbeat-sandbox-docker.sh run <release 目录> <探针目录> [情境，预设 all] [每个情境几次，预设 3] [秒数，预设 1800] [日志档]
 # 另外可以给 SBX_PROMPT=<提示变体档（.mjs，export default 一个 buildPrompt）> 换掉心跳的素材包写法（只给沙盒比较用）。
+# optin 情境（只在勾了投递的会话开口）要心跳插件自己的计时器跑：给 SBX_HB_POLICY='<JSON>' 写进沙盒心跳的 settings/policy.json
+# （只在容器里，跟正式机无关），例如每 1 分钟一拍、不抖动、不冷却、不说话的时段避开现在。
 set -euo pipefail
 VOLUME=${HBSBX_VOLUME:-whale-hbsbx-opt}
 IMAGE=${HBSBX_IMAGE:-ubuntu:24.04}
@@ -69,7 +71,7 @@ tar -C "$WORK" -cf "$WORK/sbx.tar" new probe.mjs $( [ -f "$WORK/prompt.mjs" ] &&
 set +e
 MSYS_NO_PATHCONV=1 docker run --rm -i --memory 1g --memory-swap 1g --cpus 2 --pids-limit 512 \
   -v "$VOLUME":/opt/dsh:ro -e OPENCODE_GO_API_KEY \
-  -e SECS="$SECS" -e SCENARIOS="$SCENARIOS" -e REPS="$REPS" -e HAS_PROMPT="$( [ -f "$WORK/prompt.mjs" ] && echo 1 )" \
+  -e SECS="$SECS" -e SCENARIOS="$SCENARIOS" -e REPS="$REPS" -e SBX_HB_POLICY="${SBX_HB_POLICY:-}" -e HAS_PROMPT="$( [ -f "$WORK/prompt.mjs" ] && echo 1 )" \
   "$IMAGE" bash -c '
 set -e
 mkdir -p /sbx && tar -C /sbx -xf - && rm -rf /sbx/new/node_modules && ln -s /opt/dsh/app/node_modules /sbx/new/node_modules
@@ -78,6 +80,7 @@ echo "{\"credit\":0,\"creditMax\":6,\"normalTurns\":0,\"stats\":{\"continuations
 EPOCH=$(head -c16 /dev/urandom | od -An -tx1 | tr -d " \n")
 echo "{\"closed\":false,\"epoch\":\"$EPOCH\"}" > /run/dsh-drain/control.json
 chmod 755 /run/dsh-drain; chmod 644 /run/dsh-drain/control.json
+if [ -n "$SBX_HB_POLICY" ]; then mkdir -p /sbx/state/heartbeat/settings && printf %s "$SBX_HB_POLICY" > /sbx/state/heartbeat/settings/policy.json; fi
 chown -R 65534:65534 /sbx/state /sbx/home /sbx/srv /sbx/drain /sbx/work
 chmod 700 /sbx/home; chmod -R a+rX /sbx/new /sbx/probe.mjs
 cd /sbx/work
@@ -85,7 +88,7 @@ exec setpriv --reuid=65534 --regid=65534 --clear-groups -- env -i HOME=/sbx/home
   OPENCODE_GO_API_KEY="$OPENCODE_GO_API_KEY" NODE_OPTIONS=--max-old-space-size=768 TZ=Asia/Taipei \
   DSH_HOST_MODULES=/opt/dsh/app/node_modules/@deepseek-ai DSH_DRAIN_CONTROL=/run/dsh-drain DSH_DRAIN_STATUS=/sbx/drain \
   INVOCATION_ID=$(head -c16 /dev/urandom | od -An -tx1 | tr -d " \n") \
-  SBX_RELEASE=/sbx/new SBX_GROUP_CWD=/sbx/srv/discord SBX_SCENARIOS="$SCENARIOS" SBX_REPS="$REPS" \
+  SBX_RELEASE=/sbx/new SBX_GROUP_CWD=/sbx/srv/discord SBX_HB_DATA=/sbx/state/heartbeat SBX_SCENARIOS="$SCENARIOS" SBX_REPS="$REPS" \
   SBX_PROMPT=${HAS_PROMPT:+/sbx/prompt.mjs} \
   timeout -s TERM "$SECS" /opt/dsh/node/bin/node /sbx/new/trusted-entry.mjs' < "$WORK/sbx.tar" > "$LOG" 2>&1
 echo "exit=$?"

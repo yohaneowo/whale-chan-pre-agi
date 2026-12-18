@@ -167,11 +167,12 @@ export function buildHeartbeatPrompt({
 // 她标的素材（审查第 2 轮后，主人 2026-12 决定）：只认「完全正确」的标记，其他一律当成她说的话，一个字都不删。
 // 完全正确＝回答的实体第一行（前面不能有空行）整行就只有这个标记，行首行尾可以有半形／全形空白：
 //   [c1]、[c1 回覆]、[n2]、[t3]、[p1]、[無]（编号是半形数字；字母只认半形小写 c／n／t／p；
-//   「回覆」只认这两个字、前面正好一个半形空白；括号只认同一对的 [] 、［］、【】）。
+//   「回覆」只有 c 编号可以带，只认这两个字、前面正好一个半形空白；括号只认同一对的 [] 、［］、【】）。
+//   n／t／p 带「回覆」（[t2 回覆]、［n2 回覆］、【p2 回覆】）不是正确写法，整段原样当她说的话（审查第 3 轮）。
 // 写坏的（大小写、全形英数、标记跟正文同一行、在第二行、括号不成对、前面有空行、旧式「[回覆 #編號]」……）
 // 不猜，整段原样当普通讯息送出：宁可偶尔让群友看到几个怪字，也不吞掉她该说的话。
 const TAG_LINE =
-	/^[ \t\u3000]*(?:\[(?<a>[cntp]\d+(?: 回覆)?|無)\]|［(?<b>[cntp]\d+(?: 回覆)?|無)］|【(?<c>[cntp]\d+(?: 回覆)?|無)】)[ \t\u3000\r]*$/u;
+	/^[ \t\u3000]*(?:\[(?<a>c\d+(?: 回覆)?|[ntp]\d+|無)\]|［(?<b>c\d+(?: 回覆)?|[ntp]\d+|無)］|【(?<c>c\d+(?: 回覆)?|[ntp]\d+|無)】)[ \t\u3000\r]*$/u;
 
 // 第一行是完全正确的标记就拿掉这一行，第二行起是她要说的话；不是就整段原样（tag 是 undefined）。
 export function heartbeatTag(raw) {
@@ -331,11 +332,27 @@ export class HeartbeatSessions {
 		);
 	}
 
-	async targets(signal) {
+	// 主人勾了「投递」的会话才算（2026-12-19 主人决定回到原作者的预设）：deliverable 是心跳插件自己的
+	// checkDeliverySession（读它的 bindings.json：没有纪录的、新出现的、deliver 不是 true 的都不算）。
+	// 没给 deliverable（插件没接上）或判断出错一律当成没勾：宁可不说，也不在没勾的地方开口。
+	delivers(deliverable, target) {
+		if (typeof deliverable !== 'function' || !target?.sessionId) return false;
+		try {
+			return deliverable(target.sessionId) === true;
+		} catch {
+			return false;
+		}
+	}
+
+	async targets(signal, deliverable) {
 		const { ctx } = this.runtime;
-		const legacy = this.transport?.targets() ?? [];
-		const verified =
-			(await this.transport?.gatewayScopes?.targets(signal)) ?? [];
+		const legacy = (this.transport?.targets() ?? []).filter((row) =>
+			this.delivers(deliverable, row),
+		);
+		// 都没勾就不去核对频道权限（不打 Discord，更不会叫模型）。
+		const verified = legacy.length
+			? ((await this.transport?.gatewayScopes?.targets(signal)) ?? [])
+			: [];
 		const rights = new Map(
 			verified.map((row) => [row.sessionId + '\0' + row.channelId, row]),
 		);
@@ -350,6 +367,7 @@ export class HeartbeatSessions {
 		const web = [];
 		for (const id of ids) {
 			if (
+				!this.delivers(deliverable, { sessionId: id }) ||
 				!sessionId.test(id) ||
 				registry.archivedSessionIds.includes(id) ||
 				this.transport?.sessionIsDiscord(id)
@@ -362,8 +380,9 @@ export class HeartbeatSessions {
 			if (this.registeredWeb(live ?? snapshot))
 				web.push({ sessionId: id, snapshot });
 		}
-		return [...discord, ...web].filter((target) =>
-			this.eligibleSession(target),
+		return [...discord, ...web].filter(
+			(target) =>
+				this.delivers(deliverable, target) && this.eligibleSession(target),
 		);
 	}
 
@@ -852,7 +871,7 @@ export class HeartbeatSessions {
 	}
 
 	async drainBeat(options) {
-		const { signal, gate } = options;
+		const { signal, gate, deliverable } = options;
 		if (this.active || !gate() || !this.available()) return 'gated';
 		const revision = this.revision;
 		const controller = new AbortController();
@@ -864,7 +883,7 @@ export class HeartbeatSessions {
 			AbortSignal.timeout(120_000),
 		]);
 		try {
-			const target = this.select(await this.targets(checked));
+			const target = this.select(await this.targets(checked, deliverable));
 			if (!target) return 'no-target';
 			const transport = this.transport;
 			const stable = () =>
@@ -873,6 +892,8 @@ export class HeartbeatSessions {
 				this.transport === transport &&
 				this.available() &&
 				this.eligibleSession(target) &&
+				// 跑到一半主人把这个会话关掉：不叫模型、不送。
+				this.delivers(deliverable, target) &&
 				gate();
 			if (target.channelId)
 				return await this.channelBeat(

@@ -43,6 +43,8 @@ def fake_release(root):
     join = lambda pairs: "\n// ----\n".join(old for old, _new in pairs) + "\n"
     write(root / ph.SOCIAL / "index.mjs", join(ph.SOCIAL_INDEX))
     write(root / ph.PLUGIN / "index.js", join(ph.PLUGIN_INDEX))
+    write(root / ph.HEARTBEAT / "chunk-ABFO4QII.js",
+          "function checkDeliverySession(input) {\n}\n// ----\n" + join(ph.HEARTBEAT_CHUNK))
 
 
 def fake_freeze():
@@ -92,8 +94,24 @@ class PortHeartbeatChat(unittest.TestCase):
         self.assertIn("replied_user: false", plugin)
         self.assertIn("fail_if_not_exists: true", plugin)
         self.assertIn("said: (target) =>", plugin)
+        chunk = (new / ph.HEARTBEAT / "chunk-ABFO4QII.js").read_text(encoding="utf-8")
+        self.assertIn("deliverable: (sessionId) => checkDeliverySession({ sessionId, guard: deps.guard, "
+                      "settingsDir: paths.settingsDir }).allowed === true\n      });", chunk)
+        self.assertIn("\"scoped-heartbeat\").ok,\n", chunk)
         for rel, (source, _sha) in ph.REPLACED.items():
             self.assertEqual((new / rel).read_bytes(), (REPO / source).read_bytes(), rel)
+
+    def test_heartbeat_chunk_already_ported_or_without_check_stops(self):
+        path = self.old / ph.HEARTBEAT / "chunk-ABFO4QII.js"
+        original = path.read_text(encoding="utf-8")
+        path.write_text(original + "\n        deliverable: (sessionId) => true\n", encoding="utf-8", newline="\n")
+        with self.assertRaises(ph.Mismatch):
+            ph.stage(self.old, self.tmp / "new", REPO)
+        path.write_text(original.replace("function checkDeliverySession(", "function checkOther("),
+                        encoding="utf-8", newline="\n")
+        with self.assertRaises(ph.Mismatch):
+            ph.stage(self.old, self.tmp / "new", REPO)
+        self.assertFalse((self.tmp / "new").exists())
 
     def test_baseline_mismatch_stops_everything(self):
         rel = next(iter(ph.REPLACED))
@@ -248,6 +266,67 @@ class Release(unittest.TestCase):
             with self.assertRaises(ph.Mismatch) as caught:
                 ph.release("new-hb", REPO)
         self.assertIn("current", str(caught.exception))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_current_switched_during_the_last_scan_stops_and_leaves_nothing(self):
+        # 审查第 3 轮 High：在最后一次扫 current 的时候切到另一个 release（多了清单外的补丁），
+        # 以前照样做出正式名称的 release。现在 current 放在所有扫描之后才读：停下，暂存与正式目录都不留下。
+        self.finish_current()
+        other = self.tmp / "releases" / "cur-other"
+        shutil.copytree(self.current, other)
+        write(other / "web" / "other.mjs", "// 另一个 release 的补丁\n")
+        freeze_dir(self.freeze, other)
+        link = ["releases/cur-hb"]
+        scans = []
+        real = self.freeze.file_manifest
+
+        def scanning(root):
+            result = real(root)
+            if Path(root) == self.current:
+                scans.append(root)
+                if len(scans) == 2:  # 第一次是开头核对 current，第二次是改名前的最后一次扫描
+                    link[0] = "releases/cur-other"
+            return result
+
+        with mock.patch.object(ph, "current_link", lambda: link[0]), \
+                mock.patch.object(self.freeze, "file_manifest", scanning):
+            with self.assertRaises(ph.Mismatch) as caught:
+                ph.release("new-hb", REPO)
+        self.assertEqual(len(scans), 2, "切换发生在最后一次扫描")
+        self.assertIn("cur-other", str(caught.exception))
+        self.assertFalse((self.tmp / "releases" / "new-hb").exists(), "不留正式目录")
+        self.assertEqual([n for n in self.leftovers() if n != "cur-other"], [], "不留暂存目录")
+
+    def test_manifest_written_wrong_on_disk_stops_and_leaves_nothing(self):
+        # 审查第 3 轮 Low：落盘的 MANIFEST 跟预期不一样（写坏、被改）：读回来核对，停下、连暂存目录也清掉。
+        self.finish_current()
+
+        def corrupt(root):
+            (Path(root) / "MANIFEST.json").write_text("{}", encoding="utf-8")
+
+        with mock.patch.object(self.freeze, "lock_tree", corrupt):
+            with self.assertRaises(ph.Mismatch) as caught:
+                ph.release("new-hb", REPO)
+        self.assertIn("MANIFEST", str(caught.exception))
+        self.assertEqual(self.leftovers(), [])
+
+        def garbage(root):
+            (Path(root) / "MANIFEST.json").write_text("not json", encoding="utf-8")
+
+        with mock.patch.object(self.freeze, "lock_tree", garbage):
+            with self.assertRaises(ph.Mismatch):
+                ph.release("new-hb", REPO)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_failure_right_after_rename_removes_the_new_release(self):
+        self.finish_current()
+
+        def broken(_path):
+            raise OSError("fsync 失败")
+
+        with mock.patch.object(self.freeze, "fsync_dir", broken):
+            with self.assertRaises(OSError):
+                ph.release("new-hb", REPO)
         self.assertEqual(self.leftovers(), [])
 
     def test_pinned_base_is_the_reviewed_release(self):

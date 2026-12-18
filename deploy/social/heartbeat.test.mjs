@@ -334,7 +334,7 @@ test('#1 她的回答：「本輪沉默」（含括号标点）是不说；夹�
 
 // ---- 心跳一拍 ----
 
-function setup({ turn, materials, said } = {}) {
+function setup({ turn, materials, said, targets, deliverable } = {}) {
 	const root = mkdtempSync(join(tmpdir(), 'hb-'));
 	const archiveRows = [
 		row(NOW - 2 * HOUR, BOT, '海鷗真的很兇。'),
@@ -369,8 +369,13 @@ function setup({ turn, materials, said } = {}) {
 	);
 	const calls = { turns: [], said: [], reports: [] };
 	adapter.transport = {
-		isBound: () => true,
-		targets: () => [target],
+		isBound: (where) =>
+			(targets?.() ?? [target]).some(
+				(row) =>
+					row.sessionId === where.sessionId &&
+					row.channelId === where.channelId,
+			),
+		targets: () => targets?.() ?? [target],
 		destination: async () => destination,
 		exists: async () => true,
 		quiet: () => false,
@@ -399,6 +404,8 @@ function setup({ turn, materials, said } = {}) {
 		signal,
 		gate: () => true,
 		reserve: () => true,
+		// 心跳插件的 checkDeliverySession（主人勾了投递才算）；预设这个频道勾着。
+		deliverable: deliverable ?? ((id) => id === target.sessionId),
 		publicMaterial: async (_signal, used) => {
 			const seed = {
 				id: 'public:albatross',
@@ -949,7 +956,7 @@ test('#1 一拍：她标「[c1 回覆]」就用 Discord 回覆掛在那则下面
 test('#1 一拍：标了素材但没要掛、标的是公开话题、没标、编号不存在、標[無]：照旧发普通讯息，标记那一行不送，话照说', async () => {
 	for (const text of [
 		'[c1]\n水母燈光秀聽起來好漂亮',
-		'[t2 回覆]\n水母燈光秀聽起來好漂亮',
+		'[t2]\n水母燈光秀聽起來好漂亮',
 		'水母燈光秀聽起來好漂亮',
 		'[c7 回覆]\n水母燈光秀聽起來好漂亮',
 		'[c10 回覆]\n水母燈光秀聽起來好漂亮',
@@ -970,6 +977,40 @@ test('#1 一拍：标了素材但没要掛、标的是公开话题、没标、�
 			cleanup();
 		}
 	}
+});
+
+test('#1 审查第 3 轮：只有 c 编号可以带「回覆」；n／t／p 带「回覆」（三种括号）不是标记，整行原样当她说的话送出、不掛', async () => {
+	const flagged = [];
+	for (const [open, close] of [
+		['[', ']'],
+		['［', '］'],
+		['【', '】'],
+	])
+		for (const letter of ['n', 't', 'p'])
+			flagged.push(`${open}${letter}2 回覆${close}`);
+	for (const mark of flagged) {
+		// 解析：一个字都不删；只有这一行也照样是她说的话（不是沉默）。
+		assert.deepEqual(heartbeatSpoken(`${mark}\n第一句`), {
+			text: `${mark}\n第一句`,
+		});
+		assert.deepEqual(heartbeatSpoken(mark), { text: mark });
+		// 一拍：普通讯息送出，标记那一行也在。
+		const { adapter, calls, options, cleanup } = replying(`${mark}\n第一句`);
+		try {
+			assert.equal(await adapter.drainBeat(options), 'discord-sent', mark);
+			assert.deepEqual(calls.sayOptions, [undefined], mark);
+			assert.deepEqual(
+				calls.said.map((row) => row.text),
+				[`${mark}\n第一句`],
+				mark,
+			);
+		} finally {
+			cleanup();
+		}
+	}
+	// 不带「回覆」的 n／t／p 照旧是正确标记（三种括号）。
+	for (const mark of ['[t2]', '［n3］', '【p1】'])
+		assert.equal(heartbeatSpoken(`${mark}\n第一句`).text, '第一句', mark);
 });
 
 test('#1 一拍：全形括号、【】、行首行尾空白的完全正确标记也掛回覆', async () => {
@@ -1124,6 +1165,237 @@ test('#1 心跳掛回覆送出的那句：帐本里虽然挂了回覆，也不�
 		);
 		assert.deepEqual([...adapter.replies(target, [chat.id], BOT, NOW)], []);
 		assert.equal(adapter.said(target)[0].replyTo, chat.id);
+	} finally {
+		cleanup();
+	}
+});
+
+// ---- 只在主人勾了「投递」的会话开口（2026-12-19 主人决定回到原作者的预设）----
+
+// 照心跳插件 checkDeliverySession 的规则：bindings.json 里有这个会话、而且 deliver 是 true 才算。
+function bindingsOf(rows = []) {
+	const data = { bindings: rows.map((row) => ({ ...row })) };
+	return {
+		data,
+		deliverable: (id) => {
+			const binding = data.bindings.find((row) => row.sessionId === id);
+			return Boolean(binding) && binding.deliver === true;
+		},
+		set(sessionId, deliver) {
+			const found = data.bindings.find((row) => row.sessionId === sessionId);
+			if (found) found.deliver = deliver;
+			else data.bindings.push({ sessionId, deliver, observe: false });
+		},
+	};
+}
+const GROUP_B = {
+	sessionId: 'session-00000000-0000-4000-8000-000000000002',
+	channelId: '1100000000000000011',
+};
+const DM = {
+	sessionId: 'session-00000000-0000-4000-8000-000000000003',
+	channelId: '1100000000000000021',
+	ownerId: '1100000000000000031',
+};
+
+// 每拍都有新的公开素材（不会因为没素材而不开口），看得出她到底在哪里开口。
+function switching(bindings, places = [target, GROUP_B, DM]) {
+	const list = [...places];
+	const result = setup({
+		targets: () => list,
+		deliverable: bindings.deliverable,
+	});
+	let n = 0;
+	result.calls.publicAsked = 0;
+	result.options.publicMaterial = async () => {
+		result.calls.publicAsked++;
+		n++;
+		return { id: `public:${n}`, text: `第 ${n} 條新聞` };
+	};
+	result.places = list;
+	result.where = () => result.calls.turns.map((row) => row.where.channelId);
+	result.spokeIn = () => result.calls.said.map((row) => row.where.channelId);
+	return result;
+}
+
+test('#1 投递开关：一个都没勾（bindings 是空的）：一拍都不跑——0 次模型、0 则讯息、不去拿素材也不核对频道', async () => {
+	const bindings = bindingsOf([]);
+	const { adapter, calls, options, cleanup } = switching(bindings);
+	let scoped = 0;
+	adapter.transport.gatewayScopes = {
+		targets: async () => {
+			scoped++;
+			return [];
+		},
+	};
+	try {
+		for (let i = 0; i < 5; i++)
+			assert.equal(await adapter.drainBeat(options), 'no-target');
+		assert.equal(calls.turns.length, 0, '0 次模型呼叫');
+		assert.equal(calls.said.length, 0, '0 则讯息');
+		assert.equal(calls.reports.length, 0);
+		assert.equal(calls.publicAsked, 0, '不去拿素材');
+		assert.equal(scoped, 0, '不打 Discord 核对频道');
+		// 有纪录但 deliver 是 false（例如只开了观察）也一样不算。
+		bindings.set(target.sessionId, false);
+		bindings.set(DM.sessionId, false);
+		assert.equal(await adapter.drainBeat(options), 'no-target');
+		assert.equal(calls.turns.length, 0);
+	} finally {
+		cleanup();
+	}
+});
+
+test('#1 投递开关：心跳插件没接上 deliverable（旧版插件）或判断出错：一律当成没勾', async () => {
+	const missing = switching(bindingsOf([]));
+	try {
+		delete missing.options.deliverable;
+		assert.equal(await missing.adapter.drainBeat(missing.options), 'no-target');
+		missing.options.deliverable = () => {
+			throw new Error('bindings.json 读不到');
+		};
+		assert.equal(await missing.adapter.drainBeat(missing.options), 'no-target');
+		missing.options.deliverable = () => 'true';
+		assert.equal(await missing.adapter.drainBeat(missing.options), 'no-target');
+		assert.equal(missing.calls.turns.length, 0);
+	} finally {
+		missing.cleanup();
+	}
+});
+
+test('#1 投递开关：只勾一个群聊频道：每拍都只在那个频道开口，别的频道和私讯都没有', async () => {
+	const bindings = bindingsOf([
+		{ sessionId: GROUP_B.sessionId, deliver: true },
+	]);
+	const { adapter, options, where, spokeIn, cleanup } = switching(bindings);
+	try {
+		for (let i = 0; i < 4; i++)
+			assert.equal(await adapter.drainBeat(options), 'discord-sent');
+		assert.deepEqual(where(), Array(4).fill(GROUP_B.channelId));
+		assert.deepEqual(spokeIn(), Array(4).fill(GROUP_B.channelId));
+	} finally {
+		cleanup();
+	}
+});
+
+test('#1 投递开关：只勾主人的私讯：只在私讯开口，群聊频道都没有', async () => {
+	const bindings = bindingsOf([{ sessionId: DM.sessionId, deliver: true }]);
+	const { adapter, calls, options, where, spokeIn, cleanup } =
+		switching(bindings);
+	try {
+		for (let i = 0; i < 3; i++)
+			assert.equal(await adapter.drainBeat(options), 'discord-sent');
+		assert.deepEqual(where(), Array(3).fill(DM.channelId));
+		assert.deepEqual(spokeIn(), Array(3).fill(DM.channelId));
+		assert.equal(calls.turns[0].where.ownerId, DM.ownerId);
+	} finally {
+		cleanup();
+	}
+});
+
+test('#1 投递开关：新出现的会话（bindings 里没有）预设没勾，不会被轮到', async () => {
+	const bindings = bindingsOf([{ sessionId: target.sessionId, deliver: true }]);
+	const fresh = {
+		sessionId: 'session-00000000-0000-4000-8000-000000000004',
+		channelId: '1100000000000000041',
+	};
+	const { adapter, options, places, where, cleanup } = switching(bindings, [
+		target,
+	]);
+	try {
+		assert.equal(await adapter.drainBeat(options), 'discord-sent');
+		// 她被拉进新频道（桥接多了一个会话），bindings.json 没动。
+		places.push(fresh);
+		for (let i = 0; i < 3; i++) await adapter.drainBeat(options);
+		assert.ok(!where().includes(fresh.channelId), '新会话没勾就不开口');
+		assert.deepEqual([...new Set(where())], [CHANNEL]);
+		assert.ok(
+			!bindings.data.bindings.some((row) => row.sessionId === fresh.sessionId),
+			'程式不会自己把新会话写进 bindings',
+		);
+	} finally {
+		cleanup();
+	}
+});
+
+test('#1 投递开关：勾了又关掉：关掉之后不再开口（不用重启，下一拍就照新的）；跑到一半被关掉也不叫模型', async () => {
+	const bindings = bindingsOf([
+		{ sessionId: GROUP_B.sessionId, deliver: true },
+	]);
+	const { adapter, calls, options, cleanup } = switching(bindings);
+	try {
+		assert.equal(await adapter.drainBeat(options), 'discord-sent');
+		assert.equal(calls.turns.length, 1);
+		bindings.set(GROUP_B.sessionId, false);
+		for (let i = 0; i < 3; i++)
+			assert.equal(await adapter.drainBeat(options), 'no-target');
+		assert.equal(calls.turns.length, 1, '关掉后 0 次模型呼叫');
+		assert.equal(calls.said.length, 1, '关掉后 0 则讯息');
+		// 再勾回来、这一拍在拿素材的时候主人又把它关掉：不跑那一轮。
+		bindings.set(GROUP_B.sessionId, true);
+		const ask = options.publicMaterial;
+		options.publicMaterial = async (...args) => {
+			bindings.set(GROUP_B.sessionId, false);
+			return ask(...args);
+		};
+		assert.notEqual(await adapter.drainBeat(options), 'discord-sent');
+		assert.equal(calls.turns.length, 1, '跑到一半被关掉：不叫模型');
+		assert.equal(calls.said.length, 1);
+	} finally {
+		cleanup();
+	}
+});
+
+test('#1 投递开关：心跳那一轮跑完、送出前主人关掉：不送', async () => {
+	const bindings = bindingsOf([{ sessionId: target.sessionId, deliver: true }]);
+	const { adapter, calls, options, cleanup } = setup({
+		deliverable: bindings.deliverable,
+		turn: () => {
+			bindings.set(target.sessionId, false);
+			return {
+				status: 'answered',
+				text: '水母燈光秀聽起來好漂亮',
+				reasonKind: 'completed',
+			};
+		},
+	});
+	try {
+		assert.notEqual(await adapter.drainBeat(options), 'discord-sent');
+		assert.equal(calls.turns.length, 1);
+		assert.equal(calls.said.length, 0);
+	} finally {
+		cleanup();
+	}
+});
+
+test('#1 投递开关：网页会话也一样要勾了才算', async () => {
+	const web = 'session-00000000-0000-4000-8000-000000000005';
+	const { adapter, cleanup } = setup({ targets: () => [] });
+	const session = {
+		id: web,
+		header: { agentPreset: 'whale-owner' },
+	};
+	adapter.runtime.ctx = {
+		...adapter.runtime.ctx,
+		get: (name) =>
+			name === 'workspaceRegistry'
+				? {
+						list: () => [{ sessionIds: [web] }],
+						archivedSessionIds: [],
+					}
+				: undefined,
+		sessions: { get: (id) => (id === web ? session : undefined) },
+	};
+	adapter.transport.sessionIsDiscord = () => false;
+	try {
+		assert.deepEqual(await adapter.targets(signal, () => false), []);
+		assert.deepEqual(await adapter.targets(signal, undefined), []);
+		assert.deepEqual(
+			(await adapter.targets(signal, (id) => id === web)).map(
+				(row) => row.sessionId,
+			),
+			[web],
+		);
 	} finally {
 		cleanup();
 	}

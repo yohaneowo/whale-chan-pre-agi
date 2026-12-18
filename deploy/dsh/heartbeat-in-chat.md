@@ -126,11 +126,65 @@
 
 沙盒（研究时，每个情境 6 拍）：剛道晚安 6/6 沉默（原本说 4 次）；群里正在聊 6/6 接话；冷了 20 小时 4/6 开口、都是不带素材的招呼（原本 6/6、有 1 次硬讲维基素材）；剛答應過她事 6/6 沉默（原本说 5 次）。已知管不到：同一个伺服器两个频道各说一次（她看不到别的频道）；公开素材常是维基条目开头一段，这要改素材挑选，不在这次范围。
 
+## 只在勾选的会话开口（2026-12-19）
+
+**为什么**：2026-11-25 那次让所有会话都能被投递、新会话自动纳入（release 里心跳插件的 scoped 路线整个绕过插件自己的 `bindings.json`，桥接绑着的每个 Discord 会话都会被轮到）。结果她每天轮流在 9 个地方（两个伺服器的 8 个频道加主人的私讯）说满上限，多半是对着整天没人说话的频道。主人 2026-12-19 决定**回到原作者的预设**：心跳预设不在任何频道或私讯开口，只在主人勾了「投递」的会话开口；没勾就完全不说话；一开始全部不勾（包括主人的私讯）。素材用完就不说话（`idleMode` 保持关），频率维持原本的数字。有人在聊时的主动插话（`natural-participation`）是另一个功能，没动。
+
+**怎么做的**（不发明第二份名单，勾选就是插件自己的 `bindings.json`）：
+
+- 心跳插件的 orchestrator（`chunk-ABFO4QII.js`）呼叫 `socialHeartbeatSessions.beat(...)` 时，多交一个 `deliverable(sessionId)`：就是插件自己的 `checkDeliverySession`（同一个档里原本就有，读 `settings/bindings.json`：有这个会话、`deliver === true` 才算；封存的会话不算）。每次都重读档案，所以改了不用重启，下一拍就照新的。
+- `HeartbeatSessions` 只把心跳投给 `deliverable` 说 true 的会话：
+  - 选频道前就过滤（Discord 频道与网页会话都一样）；**一个都没勾就直接 `no-target`**：不拿素材、不打 Discord 核对频道、不叫模型、不送讯息。
+  - 没交 `deliverable`（旧版插件）、判断出错、回传不是 `true`：一律当成没勾（宁可不说）。
+  - 跑到一半主人把那个会话关掉：`stable()` 也看 `deliverable`，所以还没叫模型就停、已经答完的也不送。
+  - 勾了的会话，行为跟以前一模一样（在那个频道自己的聊天会话里跑一轮、可以回「本輪沉默」、掛回覆的规则、三行沉默提示都没变）。
+- **没有任何程式会自动把会话写成 `deliver: true`**：仓库与 release 里写 `bindings.json` 的只有插件自己的设定页 RPC（`bindings.add`）与它的 CLI（`bind add`）。11/25 的「自动纳入」不是写名单，而是 scoped 路线根本不看名单；现在补上了这道检查。新会话（她被拉进新频道）在 `bindings.json` 里没有纪录，就是没勾。
+
+**插件设定页主人用不用得到**：用不到。
+
+- 设定页「会话」那一栏（`sessions.list`）只列 workspace 登记过的会话；正式机的 workspace 登记了 0 个会话（2026-12-19 唯读查过），所以 9 个 Discord 会话一个都不会出现在那一页（只会看到心跳本身的会话）。
+- 网页本身只开在 VM 的 `127.0.0.1:3080`，要靠 `open_dsh.py` 经旧的 ssh 跳板开隧道，而旧跳板已经不通。
+- 插件的 CLI（`dist/cli/index.js bind add|remove|list`）可以改同一份档，但只认会话 ID、看不出是哪个频道。所以另外做了下面这个小指令。
+
+**主人要勾一个频道时**（VM 上用 root；经 pve2：`ssh pve2` 后 `qm guest exec 102 -- …`）：
+
+1. 看有哪些会话：`python3 /root/heartbeat_deliver.py list`
+   印出编号、投递 ☑/☐、观察 ☑/☐、私讯或群聊、`#频道名称（伺服器名称）`、频道 ID、会话 ID，最后一行是「勾了投递的几个」。频道名称用 bot 凭证向 Discord 查（只读 GET，不送讯息，凭证不印出来）；查不到就只印频道 ID。`list --no-names` 完全不连 Discord。编号照频道 ID 排序，同一组会话编号不会变。
+2. 勾：`python3 /root/heartbeat_deliver.py on <编号|频道 ID|session-…>`
+3. 关：`python3 /root/heartbeat_deliver.py off <编号|频道 ID|session-…>`
+4. 全部关：`python3 /root/heartbeat_deliver.py off-all`
+
+改法照插件设定页的规则：开＝有纪录就把 `deliver` 设成 true（`observe` 不动），没纪录就新增 `deliver: true, observe: false`；关＝`observe` 是 true 的只把 `deliver` 设成 false，两个都关的整笔拿掉；全部关＝每一笔 `deliver` 设成 false、`observe` 不动、两个都关的拿掉。档案照原本的拥有者与权限原子写入。不用重启，下一拍（约每 60 分钟 ±20%）起生效。一个会话要在桥接里绑着（她在那里说过话）才会出现在清单里；勾了以后一样受一天 10 句、间隔 30 分钟、01:00～08:00 不说话的闸门管。
+
+**「观察」维持原状**：正式机 `bindings.json` 现在只有主人私讯一笔，`observe: false`，也就是没有任何会话开观察。scoped 路线（现行）根本不读 `observe`；插件里读 `observe` 的只有旧路线的省 token 判断（`userActiveInBoundSessions`），现行部署走不到。这次没改。
+
+**顺带的影响**：插件的「时间注入」本身照旧每个会话都有；只有附在时间注入后面的心跳状态列（statusbar）要投递的会话才加。现在只有主人私讯勾着，所以搬迁后主人私讯里不再附那一行状态列（时间照旧会注入）。
+
+**第一件：上线前先让正式机安静（2026-12-19 00:29 台湾时间，只改设定，没换版本、没重启）**
+
+- 做法：写心跳插件自己的专注模式档 `/var/lib/dsh/.dsh/heartbeat-discord-go/focus.json`（`{"until": 2027-12-31T16:00Z, "via": "ops-quiet-20261219"}`，dsh 拥有、600）。插件每一拍开头都重读这个档（`resolveFocusUntil`），在期限内就记一笔 `silent / focus-mode` 整拍跳过，连 social runtime 都不叫，所以不拿素材、不叫模型、不送讯息。原本没有这个档；`policy.json`、`bindings.json` 都没动（`policy.json` 只在启动时读，改它得重启）。
+- 备份：VM 的 `/root/hb-quiet-20261219/`（当时的 `policy.json`、`bindings.json`、`sent.json`、目录清单、`heartbeat-said.jsonl` 与心跳日志的行数、`RESTORE.txt`）。
+- 还原：`rm /var/lib/dsh/.dsh/heartbeat-discord-go/focus.json`（不用重启，下一拍恢复）。
+- 验证：写入后的下一拍（2026-12-19 01:09 台湾时间）心跳日志记成 `silent / focus-mode`（在 `beat_start` 之前就跳过）；`heartbeat-said.jsonl` 行数不变（48）、`sent.json` 跟备份一字不差；`dsh.service` 一直 active，没重启；krita-guard 全程 `gate=active`。
+
+**上线时的搬迁步骤**（接在「做 release」与「上线纪录」的步骤里；VM 上用 root）：
+
+1. 照「做 release」做出新 release（`CHANGED` 7 个档）；切换前把新 release 跟 current 逐档比一次（`CHANGED` 以外一字不差）。
+2. 切换前：`cp -a /var/lib/dsh/.dsh/heartbeat-discord-go/settings/bindings.json <这次的备份资料夹>/`，再把 `deploy/dsh/heartbeat_deliver.py` 放到 `/root/heartbeat_deliver.py`。
+3. 全部设成没勾（包括现在勾着的主人私讯）：`python3 /root/heartbeat_deliver.py off-all`，再 `list --no-names` 确认「勾了投递的 0 个」。
+4. `freeze.py select` 切换、重启 `dsh.service`，照「上线纪录」确认起来了。
+5. 还原第一件的暂时设定：`rm /var/lib/dsh/.dsh/heartbeat-discord-go/focus.json`。
+6. 确认：下一拍 `logs/heartbeat.jsonl` 是 `beat_start` 接 `silent / no-target`（不是 `focus-mode`），`social-runtime/heartbeat-said.jsonl` 没有新增，用量纪录没有新的「心跳」。之后主人用 `on` 勾了哪个会话，她才会在那里开口。
+7. 退回旧版：照「上线纪录」的退回步骤；旧版不看 `bindings.json`，所以退回后要先放回 `focus.json`（同第一件的内容）才不会又到处开口。
+
+**评测**：见「评测」一节的「只在勾选的会话开口」。
+
 ## 档案
 
 - `deploy/social/heartbeat-sessions.mjs`、`heartbeat-chat.mjs`、`usage-log.mjs`、`deploy/dsh/history-view.mjs`：整个换掉（基准见提交 47e7d44）。
-- `deploy/dsh/port_heartbeat_chat.py`：在 release 的 `dsh-social-runtime/index.mjs` 与 `dsh-plugin-discord/lib/index.js` 换接点、做新 release。见下面「做 release」。
-- 测试：`deploy/social/heartbeat.test.mjs`、`deploy/dsh/history-view.test.mjs`、`deploy/dsh/test_port_heartbeat_chat.py`。
+- `deploy/dsh/port_heartbeat_chat.py`：在 release 的 `dsh-social-runtime/index.mjs`、`dsh-plugin-discord/lib/index.js`、`@kanadego/dsh-heartbeat/dist/chunk-ABFO4QII.js` 换接点、做新 release。见下面「做 release」。
+- `deploy/dsh/heartbeat_deliver.py`：VM 上列会话、开关投递（见「只在勾选的会话开口」）。
+- 测试：`deploy/social/heartbeat.test.mjs`、`deploy/dsh/history-view.test.mjs`、`deploy/dsh/test_port_heartbeat_chat.py`、`deploy/dsh/test_heartbeat_deliver.py`。
 
 ## 做 release（2026-12-04 起）
 
@@ -139,16 +193,17 @@
 - 基准固定在脚本里：`BASE_RELEASE`＝`social64-trust-krita53-books-cef077-studio1128c-mem1129-lock1129b-l74a`，它的 `MANIFEST.json` sha256 固定为 `BASE_MANIFEST_SHA256`＝`8d62c4fc…783d`（2026-12-04 在 VM 上唯读核对，跟本机副本一致）。第三个参数可以省略；给了别的名字直接停下。
 - 三道核对，任何一道不过就整个停下，不留下新 release：
   1. 基准目录跟它自己的 MANIFEST 一致，而且 MANIFEST 的 sha256 等于固定值；
-  2. 新 release 跟基准比，只差 `CHANGED` 那 6 个档；
+  2. 新 release 跟基准比，只差 `CHANGED` 那几个档（2026-12-19 起 7 个：多了心跳插件的 `chunk-ABFO4QII.js`，见「只在勾选的会话开口」）；
   3. 新 release 跟 current 比，`CHANGED` 以外的档（多的、少的、内容不同的）都要一字不差；不一样就列出是哪些档（最多列 20 个）。
 - 2026-12-04 用 VM 上 hb1203 的 MANIFEST（唯读拿回来）试算：hb1203 跟 l74a 只差那 6 个档，所以现在照做会通过第 3 道。2026-12-17 在 VM 上唯读重算一次（current 仍是 hb1203、MANIFEST sha256 `128618f3…`，目录跟 MANIFEST 一致；l74a 的 MANIFEST sha256 仍等于固定值；两者只差那 6 个档），结果一样。
+- 审查第 3 轮：current 在最后一次扫 current 时被切换，以前照样做出正式 release。现在「current 指向哪里」放在**所有扫描之后、改名之前**只读一次；落盘的 `MANIFEST.json` 也读回来跟预期比；改名后马上出错（例如 fsync）连正式目录一起清掉。
 - 审查第 2 轮：做的这段时间有人切换 current（`freeze.py select`），以前可能放行、或停下却留下正式名称的 release。现在所有可失败的核对（新 release 跟它的 MANIFEST、基准没被动、**current 还指向开始时那个 release**、current 没被动）都在改名成正式名称之前做；任何一项不过就删掉暂存目录、不留下新 release。改名之后到 `freeze.py select` 之间的空档不在脚本里管（要共用部署锁得改 `freeze.py`，这次不做）：所以步骤 4 切换前要再确认一次 current 还是步骤 1 看到的那个。
 
 步骤（VM 上用 root；这次没有做，只改了脚本和文件）：
 
 1. 把要上线的提交放到 VM（跟以前一样），确认 `readlink /opt/dsh/heartbeat-trust-db2df/current` 是现在上线的那一版。
 2. `python3 deploy/dsh/port_heartbeat_chat.py release <新名字> <仓库根目录>`（不用再给第三个参数）。
-3. 看输出：「跟 current（…）比：CHANGED 以外的档都一样」、6 个档各自的 sha256 开头与「跟 current 一样／不同」、新 MANIFEST 的 sha256。停下的话照讯息处理：current 有补丁就先把补丁收进仓库或确认可以丢，再改脚本重审，**不要**绕过核对。
+3. 看输出：「跟 current（…）比：CHANGED 以外的档都一样」、`CHANGED` 每个档各自的 sha256 开头与「跟 current 一样／不同」、新 MANIFEST 的 sha256。停下的话照讯息处理：current 有补丁就先把补丁收进仓库或确认可以丢，再改脚本重审，**不要**绕过核对。
 4. 之后照「上线纪录」那一节用 `freeze.py select` 切换、重启、确认；退回同样照那一节。
 
 ## 评测
@@ -192,6 +247,16 @@
   | `quiet-ended` 剛道晚安（24 分钟前） | 0/6  | 0      | —                             | 6 次都沉默                                                                                  |
 
   16 次开口，标记 **16 次完全正确、0 次写坏**（都是自己一行、写在最前面），所以没有任何标记漏到 Discord；送出的 16 句里也没有 @、链接；24 拍都没有用工具。reply-gap 沉默 3 次（上一次 2 次），样本小，只看方向。
+
+- **只在勾选的会话开口**（2026-12-19，`port_heartbeat_chat.py stage` 从 l74a 做的复本（`CHANGED` 7 个档，基准 MANIFEST sha256 等于固定值），`deepseek-v4.1-flash`，情境 `optin`）：不直接叫 `channelBeat`，让心跳插件自己的计时器跑真的 orchestrator → `scoped.beat`（带插件的 `checkDeliverySession`）→ 选频道，读沙盒自己的 `bindings.json`。三个地方：甲、乙两个群聊频道和一个私讯，各自先暖场聊一句。沙盒心跳设定 `SBX_HB_POLICY`（只在容器里）：每 1 分钟一拍、不抖动、不冷却。
+
+  | 阶段                 | `bindings.json`    | 每拍结果                                    | 叫模型（在哪）   | 送出的讯息       |
+  | -------------------- | ------------------ | ------------------------------------------- | ---------------- | ---------------- |
+  | 都没勾               | 空的               | 4 拍都 `no-target`                          | **0 次**         | **0 则**         |
+  | 只勾乙               | 乙 `deliver: true` | 6 拍：4 次 `discord-sent`、2 次「本輪沉默」 | 6 次，**都在乙** | 4 则，**都在乙** |
+  | 再把乙关掉（不重启） | 空的               | 3 拍都 `no-target`                          | **0 次**         | **0 则**         |
+
+  甲与私讯全程 0 次。乙的 4 句都接她那一拍的群聊素材（标记 4 次都是完全正确的 `[c1]`，没有漏出）。前两次试跑沙盒自己的假回放把每个会话都对到同一个频道，心跳那一轮被回放关卡拒绝（`reason: error`，没说话）；改成照会话对到各自的频道后才是上表（是沙盒假件的问题，正式的桥接本来就照频道对）。
 
 ## 审查（Codex gpt-6.2-sol，3 轮，到上限停下）
 

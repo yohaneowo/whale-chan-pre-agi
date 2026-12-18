@@ -8,7 +8,9 @@
    - dsh-social-runtime/index.mjs：心跳一拍拿 2～3 条同频道素材（heartbeatMaterials，每条过隐私关卡）、
      心跳那一轮挡掉所有工具、用量记成「心跳」、群聊素材的时限做成设定（heartbeatChatMaxAgeMinutes，预设 360）；
    - dsh-plugin-discord/lib/index.js：桥接在频道会话里跑心跳那一轮（排在这个频道的对话后面、有人说话就取消）、
-     心跳送出的话记进频道纪录（插话判断看得到）、回放拿得到心跳说过的话与她在帐本里的回答。
+     心跳送出的话记进频道纪录（插话判断看得到）、回放拿得到心跳说过的话与她在帐本里的回答；
+   - @kanadego/dsh-heartbeat/dist/chunk-ABFO4QII.js（2026-12-19）：把插件自己的 checkDeliverySession
+     交给 social runtime，只在主人勾了「投递」的会话开口（照原作者的预设）。
 任何一个接点对不上就整个停下，一个档都不写。
 
 用法：
@@ -191,7 +193,23 @@ PLUGIN_INDEX = [
      PROVIDER),
 ]
 
-CHANGED = sorted([*REPLACED, f"{SOCIAL}/index.mjs", f"{PLUGIN}/index.js"])
+# ---- @kanadego/dsh-heartbeat/dist/chunk-ABFO4QII.js（心跳插件的 orchestrator）----
+# 2026-12-19 主人决定回到原作者的预设：只在主人勾了「投递」的会话开口。release 里的 scoped 路线（11/25 加的）
+# 整个绕过 bindings，所以每个 Discord 会话都会被轮到；这里把插件自己的 checkDeliverySession（同一个档里、
+# 读它的 bindings.json）交给 social runtime，没纪录、新出现的、deliver 不是 true 的会话都不算。
+HEARTBEAT = "web/node_modules/@kanadego/dsh-heartbeat/dist"
+HEARTBEAT_CHUNK = [
+    ("        gate: () => canSend(deps.guard, deps.policy, paths).ok,\n"
+     "        reserve: () => confirmSend(deps.guard, deps.policy, paths, \"topic\", \"scoped-heartbeat\").ok\n"
+     "      });\n",
+     "        gate: () => canSend(deps.guard, deps.policy, paths).ok,\n"
+     "        reserve: () => confirmSend(deps.guard, deps.policy, paths, \"topic\", \"scoped-heartbeat\").ok,\n"
+     "        // 只在主人勾了「投递」的会话开口（照原作者的预设：bindings.json 里有这个会话、deliver 是 true；每次都重读）。\n"
+     "        deliverable: (sessionId) => checkDeliverySession({ sessionId, guard: deps.guard, settingsDir: paths.settingsDir }).allowed === true\n"
+     "      });\n"),
+]
+
+CHANGED = sorted([*REPLACED, f"{SOCIAL}/index.mjs", f"{PLUGIN}/index.js", f"{HEARTBEAT}/chunk-ABFO4QII.js"])
 
 
 class Mismatch(Exception):
@@ -227,6 +245,13 @@ def plan(old, repo):
     if "heartbeatTurn(" in plugin:
         raise Mismatch("dsh-plugin-discord/lib/index.js：已经移植过")
     texts[f"{PLUGIN}/index.js"] = apply_pairs(plugin, PLUGIN_INDEX, "dsh-plugin-discord/lib/index.js")
+    chunk = read(f"{HEARTBEAT}/chunk-ABFO4QII.js")
+    if "deliverable: (sessionId) =>" in chunk:
+        raise Mismatch("dsh-heartbeat/dist/chunk-ABFO4QII.js：已经移植过")
+    if chunk.count("function checkDeliverySession(") != 1:
+        raise Mismatch("dsh-heartbeat/dist/chunk-ABFO4QII.js：找不到插件自己的 checkDeliverySession")
+    texts[f"{HEARTBEAT}/chunk-ABFO4QII.js"] = apply_pairs(chunk, HEARTBEAT_CHUNK,
+                                                         "dsh-heartbeat/dist/chunk-ABFO4QII.js")
     return texts
 
 
@@ -291,6 +316,7 @@ def release(name, repo, base=None):
     _current_data, current_manifest = checked_manifest(freeze, current, "现行 release（current）")
     tmp = Path(tempfile.mkdtemp(prefix=".stage-", dir=ROOT / "releases"))
     tmp.rmdir()
+    renamed = False
     try:
         stage(old, tmp, repo)
         (tmp / "MANIFEST.json").unlink()
@@ -307,22 +333,35 @@ def release(name, repo, base=None):
         freeze.lock_tree(tmp)
         # 可失败的核对都在改名之前做（审查第 2 轮）：做的这段时间 current 被切换、基准或 current 被动到，
         # 就停下、不留下正式名称的 release。改名到之后 freeze.py select 那段空档不在这里管（见 heartbeat-in-chat.md）。
+        # 落盘的 MANIFEST 读回来核对（审查第 3 轮 Low：以前只跟记忆体里的比）。
+        try:
+            written = json.loads((tmp / "MANIFEST.json").read_bytes())
+        except ValueError:
+            written = None
+        if written != manifest:
+            raise Mismatch("新 release 写进磁碟的 MANIFEST 跟预期的不一样")
         if freeze.file_manifest(tmp) != manifest:
             raise Mismatch("新 release 写完以后跟 MANIFEST 对不上")
         if freeze.file_manifest(old) != old_manifest:
             raise Mismatch("基准 release 被动到了")
-        if current_link() != current_rel:
-            raise Mismatch(f"做的这段时间 current 从 {current_rel} 换成了 {current_link()}，请确认后重做")
         if freeze.file_manifest(current) != current_manifest:
             raise Mismatch("现行 release（current）被动到了")
+        # current 指向哪里放在所有扫描之后、改名之前读，而且只读一次（审查第 3 轮 High：
+        # 以前在扫 current 之前读，扫的期间被切换就漏掉，照样做出正式名称的 release）。
+        now_rel = current_link()
+        if now_rel != current_rel:
+            raise Mismatch(f"做的这段时间 current 从 {current_rel} 换成了 {now_rel}，请确认后重做")
         tmp.rename(new)
+        renamed = True
         freeze.fsync_dir(ROOT / "releases")
     except BaseException:
-        if tmp.exists():
-            for p in [*tmp.rglob("*"), tmp]:
-                if not p.is_symlink() and p.is_dir():
-                    os.chmod(p, 0o755)
-            shutil.rmtree(tmp)
+        # 停下就把暂存目录与（万一已经改名的）正式目录都清掉，不留下半成品。
+        for leftover in [tmp, *([new] if renamed else [])]:
+            if leftover.exists():
+                for p in [*leftover.rglob("*"), leftover]:
+                    if not p.is_symlink() and p.is_dir():
+                        os.chmod(p, 0o755)
+                shutil.rmtree(leftover)
         raise
     print("新 release 做好了：", name, "（从基准", BASE_RELEASE, "）")
     print("跟 current（", current_rel, "）比：CHANGED 以外的档都一样")
