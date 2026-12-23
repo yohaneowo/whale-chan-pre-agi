@@ -346,6 +346,26 @@
 
 ## 上线纪录
 
+**2026-12-24 04:26（台湾时间）上线「只在勾选的会话开口」**（主人的指示：复审没有 High 就直接上线、上线时先都不勾。投递开关第 3 轮复审 `f04ff84`：0 High、4 Medium、1 Low，这次都不修）。
+
+- 新 release：`social64-trust-krita53-books-cef077-studio1128c-mem1129-lock1129b-hb1224`，从提交 `f04ff84` 用 `port_heartbeat_chat.py release` 做出（基准 l74a，7 个接点全部对上），MANIFEST sha256 `b8c65948…2e84`。跟 current（hb1203）比，`CHANGED` 以外一字不差；7 个里有 5 个跟 hb1203 不同（`index.mjs`、`usage-log.mjs` 跟 hb1203 本来就一样）。
+- 旧 release（退回用，目录保留）：`…-lock1129b-hb1203`。
+- 仓库放法：本机做 git bundle（6.7 MB），分 10 段（每段 700 KB，`qm guest exec --pass-stdin`）传到 VM 的 `/root/hb1224-f04ff84/`，sha256 两边一致后 clone 成 `repo`、删掉 bundle。备份在 VM 的 `/root/hb1224-deploy/`（上线前的 `bindings.json`、`focus.json`、`sent.json`、`policy.json`、current 名称、旧 MANIFEST sha256、`dsh.service` 状态、日志行数、release 与比对的输出、切换与拿掉专注模式的时间）。
+- 每一步（时间都是 2026-12-23 UTC）：
+  0. 开始前：current 是 hb1203、没有在跑的 `freeze.py` 或移植脚本、releases 底下没有半成品。
+  1. VM 上先跑三组 Python 测试（移植脚本、`heartbeat_deliver`、`compare_release`；只在 `/tmp` 的暂存目录读写，跑完删掉）：root 跑 73 个全过（跳过 1 个：要本机的基准外挂副本），另用 `nobody` 跑后两组 54 个全过。Windows 上跳过的 5 个 Linux 案例（专注档真符号连结、release 真符号连结、FIFO、真实拥有者与模式、写名单固定 0600）两种身分都通过。
+  2. 19:24 备份、19:25 做 release。
+  3. 19:26 `quiet-on`（重写成 `{"until": 1830268800000, "via": "ops-quiet-20261224"}`，dsh 拥有、0600），`quiet-check` 回 0。重写后旧版的下一拍（20:16:55）仍记成 `silent / focus-mode`。
+  4. 20:26 `off-all`（原本勾着 1 笔：主人私讯），`list --no-names`：9 个会话、勾了投递的 0 个、没有名单警告。
+  5. 切换前：current 没变；`compare_release.py` 回 0（只有清单上的 5 个档不同）；另外照第 3 轮复审 M4 自己比了两棵树每一项的完整模式位与拥有者（966 项，0 处不同）；`quiet-check` 回 0；`beat-idle` 回 0。照 M1 直接看日志：最后一次 `beat_start` 是 12-18 16:16:53，5 秒后有结束纪录，之后 124 拍全是 `focus-mode`，没有别的 `beat_start`；从 12-18 起 `dsh.service` 日志没有「audit append failed」。dsh 前 15 分钟没有任何日志（没人在对话），Krita 是 20:00 闲置重启计时器重开的、画室没在画。
+  6. 20:26:49 `freeze.py select` 切到 hb1224、重启 `dsh.service`：20:26:51 active、`NRestarts=0`，这一次启动有「上锁就绪」与「gateway ready」，current 指向 hb1224，启动后没有错误日志。启动那一拍（20:27:10）还在专注模式，记成 `focus-mode`。
+  7. 20:27:52 `quiet-off`，`quiet-check` 回 4，`list` 最后一行是「专注模式（focus.json）：没有」。
+  8. 新版第一个定时拍（21:27:05，台湾时间 05:27，在 01:00～08:00 里）：`beat_start` 接 `silent / gated`。`heartbeat-said.jsonl` 维持 48 行；用量纪录 `calls.jsonl` 的「心跳」维持 58 笔（最后一笔是 12-18），没有新的心跳模型呼叫。门槛放行（台湾时间 08:00 以后）的第一拍要是 `no-target`，还没看到。
+- 全程 krita-guard `gate=active`、可用记忆体约 3.6～4.1 GB。没动 `policy.json`、natural-participation 的设定。
+- 做 release 与比对时 Python 3.12 印出一行 `SyntaxWarning: invalid escape sequence '\d'`（`port_heartbeat_chat.py` 的 `TRANSPORT`，从 f0cd85d 就有）：非 raw 字串里的 `\d` 原样保留，写进 JS 的正规表示式是对的，无害。
+
+**退回旧版**（要退回 hb1203）：先 `python3 /root/heartbeat_deliver.py quiet-on`、`quiet-check` 回 0，再照下面「退回旧版」的步骤，把名字换成 `…-lock1129b-hb1203`（`freeze.py select … social64-trust-krita53-books-cef077-studio1128c-mem1129-lock1129b-hb1203`、重启、确认），下一拍要是 `silent / focus-mode`。专注模式留着（在旧版上拿掉，她会回到每个会话轮流开口）。
+
 **2026-12-03 10:20（台湾时间）上线**（主人同意「直接上线吧」）。
 
 - 新 release：`social64-trust-krita53-books-cef077-studio1128c-mem1129-lock1129b-hb1203`（从提交 2570b1e 用 `port_heartbeat_chat.py release` 做出，6 个档的接点全部对上，没有停下；MANIFEST sha256 `128618f3…`）。
