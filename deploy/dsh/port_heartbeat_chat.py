@@ -220,6 +220,26 @@ PLUGIN_INDEX = [
 # 整个绕过 bindings，所以每个 Discord 会话都会被轮到；这里把插件自己的 checkDeliverySession（同一个档里、
 # 读它的 bindings.json）交给 social runtime，没纪录、新出现的、deliver 不是 true 的会话都不算。
 HEARTBEAT = "web/node_modules/@kanadego/dsh-heartbeat/dist"
+# 档头 import 的 loadBindings（用来认出这个档；新加的 import 接在它后面）。
+HEARTBEAT_IMPORT = "import {\n  loadBindings\n} from \"./chunk-77UYDI2A.js\";\n"
+SOCIAL_DELIVERY_IMPORTS = ("import socialDeliveryFs from \"fs\";\n"
+                           "import { bindingsFilePath as socialBindingsFile } from \"./chunk-77UYDI2A.js\";\n")
+# 交给 social runtime 的名单（审查第 2 轮 M4）：插件的 loadBindings 把读不懂、顶层没有 bindings 阵列都化成
+# 空阵列，social runtime 就分不出「合法的空名单」与「名单坏了」（坏了记成 no-target）。这里自己读一次：
+# 没有档＝合法的空名单（跟插件一样）；读不到、不是 JSON 就丢错；顶层不是物件或没有 bindings 阵列回传 null。
+# social runtime 收到丢错或不是阵列，一律记成 bindings-invalid、哪里都不投。每次重验只叫一次（审查第 2 轮 M5）。
+SOCIAL_DELIVERY_BINDINGS = (
+    "function socialDeliveryBindings(guard, settingsDir) {\n"
+    "  let text;\n"
+    "  try {\n"
+    "    text = socialDeliveryFs.readFileSync(guard.assert(socialBindingsFile(settingsDir)), \"utf8\");\n"
+    "  } catch (error) {\n"
+    "    if (error?.code === \"ENOENT\") return [];\n"
+    "    throw error;\n"
+    "  }\n"
+    "  const raw = JSON.parse(text);\n"
+    "  return raw && typeof raw === \"object\" && !Array.isArray(raw) && Array.isArray(raw.bindings) ? raw.bindings : null;\n"
+    "}\n")
 HEARTBEAT_CHUNK = [
     ("        gate: () => canSend(deps.guard, deps.policy, paths).ok,\n"
      "        reserve: () => confirmSend(deps.guard, deps.policy, paths, \"topic\", \"scoped-heartbeat\").ok\n"
@@ -232,15 +252,12 @@ HEARTBEAT_CHUNK = [
      "        deliveryBindings: () => socialDeliveryBindings(deps.guard, paths.settingsDir)\n"
      "      });\n"),
     # 模组层的小函式：beat() 里后面另有一个 const { loadBindings }（同一个区块、还没执行到），
-    # 在那里直接写 loadBindings 会碰到「初始化前不能用」而整个判成没勾；所以放在模组层，用档头 import 的那个。
+    # 在那里直接写会碰到「初始化前不能用」而整个判成没勾；所以放在模组层。
     ("function checkDeliverySession(input) {\n",
-     "function socialDeliveryBindings(guard, settingsDir) {\n"
-     "  return loadBindings(guard, settingsDir).bindings;\n"
-     "}\n"
-     "function checkDeliverySession(input) {\n"),
+     SOCIAL_DELIVERY_BINDINGS + "function checkDeliverySession(input) {\n"),
+    # socialDeliveryBindings 自己读档（不用插件的 loadBindings：它把读不懂、格式不对都化成空名单）。
+    (HEARTBEAT_IMPORT, HEARTBEAT_IMPORT + SOCIAL_DELIVERY_IMPORTS),
 ]
-# 档头 import 的 loadBindings（模组层，socialDeliveryBindings 用的就是它）。
-HEARTBEAT_IMPORT = "import {\n  loadBindings\n} from \"./chunk-77UYDI2A.js\";\n"
 
 CHANGED = sorted([*REPLACED, f"{SOCIAL}/index.mjs", f"{PLUGIN}/index.js", f"{HEARTBEAT}/chunk-ABFO4QII.js"])
 

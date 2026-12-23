@@ -1669,3 +1669,74 @@ test('#1 投递名单（审查第 4 轮 M1）：合格的名单照常；规则�
 		],
 	);
 });
+
+// ---- 审查第 2 轮 M4／M5：顶层坏掉记成 bindings-invalid；同一次判断只读一次名单 ----
+
+test('#1 投递名单（审查第 2 轮 M4）：插件交来的不是名单（顶层没有 bindings 阵列、读不懂）记成 bindings-invalid，不是 no-target', async () => {
+	const original = console.error;
+	console.error = () => {};
+	try {
+		for (const deliveryBindings of [
+			() => null,
+			() => 'string',
+			() => ({ bindings: [] }),
+			() => {
+				throw new SyntaxError('Unexpected token N in JSON');
+			},
+		]) {
+			const bindings = bindingsOf([]);
+			const { adapter, calls, options, cleanup } = switching(bindings);
+			options.deliveryBindings = deliveryBindings;
+			try {
+				assert.equal(await adapter.drainBeat(options), 'bindings-invalid');
+				assert.equal(calls.turns.length, 0);
+				assert.equal(calls.publicAsked, 0);
+			} finally {
+				cleanup();
+			}
+		}
+		// 合法的空名单才是 no-target。
+		const bindings = bindingsOf([]);
+		const { adapter, options, cleanup } = switching(bindings);
+		try {
+			assert.equal(await adapter.drainBeat(options), 'no-target');
+		} finally {
+			cleanup();
+		}
+	} finally {
+		console.error = original;
+	}
+});
+
+test('#1 投递名单（审查第 2 轮 M5）：同一次判断只读一次名单，验证与查询用同一份；中间被换档不会验旧用新', () => {
+	const { adapter, cleanup } = setup();
+	const good = [{ sessionId: DM.sessionId, deliver: true, observe: false }];
+	// 换档后的那份坏了（同一个会话两笔，第一笔真）：插件自己找第一笔会说可以。
+	const bad = [
+		{ sessionId: GROUP_B.sessionId, deliver: true, observe: false },
+		{ sessionId: GROUP_B.sessionId, deliver: false, observe: false },
+	];
+	let reads = 0;
+	const deliveryBindings = () => (reads++ === 0 ? good : bad);
+	const original = console.error;
+	console.error = () => {};
+	try {
+		const check = adapter.deliveryCheck({
+			deliverable: () => true,
+			deliveryBindings,
+		});
+		// 第一次读到的是合格、没有乙的那份：乙不能投（以前会去第二份查到乙的真值）。
+		assert.equal(check(GROUP_B.sessionId), false);
+		assert.equal(reads, 1, '一次判断只读一次');
+		// 之后每次都读到坏的那份：整份不信。
+		assert.equal(check(GROUP_B.sessionId), false);
+		assert.equal(reads, 2);
+		// 读到合格的那份时照常判断。
+		reads = 0;
+		assert.equal(check(DM.sessionId), true);
+		assert.equal(reads, 1);
+	} finally {
+		console.error = original;
+		cleanup();
+	}
+});

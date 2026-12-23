@@ -45,7 +45,8 @@ def fake_release(root):
     write(root / ph.PLUGIN / "index.js", join(ph.PLUGIN_INDEX))
     # 心跳插件的 chunk：档头 import 的 loadBindings、插件自己的 checkDeliverySession、scoped.beat 的接点。
     write(root / ph.HEARTBEAT / "chunk-ABFO4QII.js",
-          ph.HEARTBEAT_IMPORT + "// ----\n" + join(ph.HEARTBEAT_CHUNK) + "}\n")
+          ph.HEARTBEAT_IMPORT + "// ----\n"
+          + join([pair for pair in ph.HEARTBEAT_CHUNK if pair[0] != ph.HEARTBEAT_IMPORT]) + "}\n")
 
 
 def fake_freeze():
@@ -100,10 +101,11 @@ class PortHeartbeatChat(unittest.TestCase):
                       "settingsDir: paths.settingsDir }).allowed === true,\n", chunk)
         self.assertIn("deliveryBindings: () => socialDeliveryBindings(deps.guard, paths.settingsDir)\n      });",
                       chunk)
-        # 名单从模组层的小函式读（审查第 4 轮 M1；beat() 里那个 const loadBindings 还在初始化前）。
-        self.assertIn("function socialDeliveryBindings(guard, settingsDir) {\n"
-                      "  return loadBindings(guard, settingsDir).bindings;\n}\nfunction checkDeliverySession(input) {\n",
-                      chunk)
+        # 名单从模组层的小函式读（审查第 4 轮 M1；beat() 里那个 const loadBindings 还在初始化前），
+        # 自己读档、分得出坏名单（审查第 2 轮 M4），用的 fs 与档名函式在档头另外 import。
+        self.assertIn(ph.SOCIAL_DELIVERY_BINDINGS + "function checkDeliverySession(input) {\n", chunk)
+        self.assertIn(ph.HEARTBEAT_IMPORT + ph.SOCIAL_DELIVERY_IMPORTS, chunk)
+        self.assertEqual(chunk.count("import socialDeliveryFs from"), 1)
         self.assertIn("\"scoped-heartbeat\").ok,\n", chunk)
         for rel, (source, _sha) in ph.REPLACED.items():
             self.assertEqual((new / rel).read_bytes(), (REPO / source).read_bytes(), rel)

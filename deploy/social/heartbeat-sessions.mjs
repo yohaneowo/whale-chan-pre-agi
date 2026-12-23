@@ -373,15 +373,22 @@ export class HeartbeatSessions {
 		}
 	}
 
-	// 名单整份的问题（读不到、出错也算）；没有就是空阵列。
-	bindingsProblems(deliveryBindings) {
+	// 读一次名单，回传这一份与它的问题（读不到、出错、顶层不是名单也算问题；没有问题就是空阵列）。
+	// 同一次判断只读这一次，验证与查询都用这一份（审查第 2 轮 M5：以前验一份、查另一份，中间被换档会验旧用新）。
+	readBindings(deliveryBindings) {
 		if (typeof deliveryBindings !== 'function')
-			return ['心跳插件没交名单（deliveryBindings）'];
+			return { rows: [], problems: ['心跳插件没交名单（deliveryBindings）'] };
+		let rows;
 		try {
-			return bindingsProblems(deliveryBindings());
+			rows = deliveryBindings();
 		} catch {
-			return ['名单读不到'];
+			return { rows: [], problems: ['名单读不到'] };
 		}
+		return { rows, problems: bindingsProblems(rows) };
+	}
+
+	bindingsProblems(deliveryBindings) {
+		return this.readBindings(deliveryBindings).problems;
 	}
 
 	// 名单不可信时记一笔错误（同样的问题只记一次，改了再记），心跳一拍的结果另外记成 bindings-invalid。
@@ -395,17 +402,17 @@ export class HeartbeatSessions {
 		);
 	}
 
-	// 一个会话能不能投：名单整份合格、这个会话那一笔 deliver 是 true，而且插件自己的 checkDeliverySession
-	// 也说可以（它另外挡封存的会话）。名单每次都重读（插件也是），所以改了不用重启。
+	// 一个会话能不能投：名单整份合格、这个会话那一笔 deliver 是 true（同一份名单上判断），而且插件自己的
+	// checkDeliverySession 也说可以（它另外挡封存的会话）。名单每次都重读（插件也是），所以改了不用重启。
 	deliveryCheck({ deliverable, deliveryBindings }) {
 		return (id) => {
 			if (typeof deliverable !== 'function') return false;
-			const problems = this.bindingsProblems(deliveryBindings);
+			const { rows, problems } = this.readBindings(deliveryBindings);
 			if (problems.length) {
 				if (typeof deliveryBindings === 'function') this.warnBindings(problems);
 				return false;
 			}
-			const row = deliveryBindings().find((b) => b.sessionId === id);
+			const row = rows.find((b) => b.sessionId === id);
 			return row?.deliver === true && deliverable(id) === true;
 		};
 	}
