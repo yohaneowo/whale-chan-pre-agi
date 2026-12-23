@@ -9,6 +9,7 @@ import test from 'node:test';
 import { CALL_NAMES, FISH_CALL, HeartbeatChat } from './heartbeat-chat.mjs';
 import {
 	HeartbeatSessions,
+	bindingsProblems,
 	buildHeartbeatPrompt,
 	heartbeatReplyTo,
 	heartbeatSpoken,
@@ -16,7 +17,7 @@ import {
 } from './heartbeat-sessions.mjs';
 import { callKind } from './usage-log.mjs';
 
-const { AbortController } = globalThis;
+const { AbortController, console } = globalThis;
 const CHANNEL = '1100000000000000001';
 const GUILD = '1100000000000000002';
 const BOT = '1100000000000000009';
@@ -334,7 +335,14 @@ test('#1 她的回答：「本輪沉默」（含括号标点）是不说；夹�
 
 // ---- 心跳一拍 ----
 
-function setup({ turn, materials, said, targets, deliverable } = {}) {
+function setup({
+	turn,
+	materials,
+	said,
+	targets,
+	deliverable,
+	deliveryBindings,
+} = {}) {
 	const root = mkdtempSync(join(tmpdir(), 'hb-'));
 	const archiveRows = [
 		row(NOW - 2 * HOUR, BOT, '海鷗真的很兇。'),
@@ -406,6 +414,10 @@ function setup({ turn, materials, said, targets, deliverable } = {}) {
 		reserve: () => true,
 		// 心跳插件的 checkDeliverySession（主人勾了投递才算）；预设这个频道勾着。
 		deliverable: deliverable ?? ((id) => id === target.sessionId),
+		// 插件的 bindings.json 整份（审查第 4 轮 M1：先整份验过）；预设只有这个频道一笔、勾着。
+		deliveryBindings:
+			deliveryBindings ??
+			(() => [{ sessionId: target.sessionId, deliver: true, observe: false }]),
 		publicMaterial: async (_signal, used) => {
 			const seed = {
 				id: 'public:albatross',
@@ -922,7 +934,11 @@ function replying(text, extra = {}) {
 	result.calls.sayOptions = [];
 	const say = result.adapter.transport.say;
 	result.adapter.transport.say = async (where, said, saySignal, options) => {
-		result.calls.sayOptions.push(options);
+		// 送件一律带着投递检查（审查第 4 轮 H1）；这里只比掛不掛回覆。
+		assert.equal(typeof options?.still, 'function');
+		const rest = { ...options };
+		delete rest.still;
+		result.calls.sayOptions.push(Object.keys(rest).length ? rest : undefined);
 		const sent = await say(where, said, saySignal, options);
 		return sent && options?.replyTo
 			? { ...sent, replyTo: options.replyTo }
@@ -1177,6 +1193,7 @@ function bindingsOf(rows = []) {
 	const data = { bindings: rows.map((row) => ({ ...row })) };
 	return {
 		data,
+		rows: () => data.bindings,
 		deliverable: (id) => {
 			const binding = data.bindings.find((row) => row.sessionId === id);
 			return Boolean(binding) && binding.deliver === true;
@@ -1204,6 +1221,7 @@ function switching(bindings, places = [target, GROUP_B, DM]) {
 	const result = setup({
 		targets: () => list,
 		deliverable: bindings.deliverable,
+		deliveryBindings: bindings.rows,
 	});
 	let n = 0;
 	result.calls.publicAsked = 0;
@@ -1350,6 +1368,7 @@ test('#1 投递开关：心跳那一轮跑完、送出前主人关掉：不送',
 	const bindings = bindingsOf([{ sessionId: target.sessionId, deliver: true }]);
 	const { adapter, calls, options, cleanup } = setup({
 		deliverable: bindings.deliverable,
+		deliveryBindings: bindings.rows,
 		turn: () => {
 			bindings.set(target.sessionId, false);
 			return {
@@ -1399,4 +1418,254 @@ test('#1 投递开关：网页会话也一样要勾了才算', async () => {
 	} finally {
 		cleanup();
 	}
+});
+
+// ---- 审查第 4 轮 H1：同一拍里已经在排队的心跳，主人关掉以后不叫模型、不送 ----
+
+// 一个停住的等待：started 在有人开始等的时候放行，release() 再让它继续。
+function gate() {
+	let release, started;
+	const begun = new Promise((resolve) => (started = resolve));
+	const done = new Promise((resolve) => (release = resolve));
+	return {
+		begun,
+		release,
+		wait: (value) => {
+			started();
+			return done.then(() => value);
+		},
+	};
+}
+
+test('#1 投递开关（审查第 4 轮 H1）：等便条的时候主人关掉：不叫模型、不送', async () => {
+	const bindings = bindingsOf([{ sessionId: target.sessionId, deliver: true }]);
+	const { adapter, calls, options, cleanup } = setup({
+		deliverable: bindings.deliverable,
+		deliveryBindings: bindings.rows,
+	});
+	const note = gate();
+	options.notepadMaterial = async (_key, taken) => {
+		const material = {
+			id: 'note:1',
+			text: '想問大家冬天都吃什麼',
+			sourceId: 'n',
+		};
+		return taken(material) ? null : material;
+	};
+	options.markNotepad = () => note.wait();
+	try {
+		const beat = adapter.drainBeat(options);
+		await note.begun;
+		bindings.set(target.sessionId, false);
+		note.release();
+		assert.equal(await beat, 'revoked');
+		assert.equal(calls.turns.length, 0, '0 次模型');
+		assert.equal(calls.said.length, 0, '0 则讯息');
+	} finally {
+		cleanup();
+	}
+});
+
+test('#1 投递开关（审查第 4 轮 H1）：投递检查一路交给桥接与送件，问的时候读的是当下的勾选', async () => {
+	const bindings = bindingsOf([{ sessionId: target.sessionId, deliver: true }]);
+	const seen = {};
+	const { adapter, calls, options, cleanup } = setup({
+		deliverable: bindings.deliverable,
+		deliveryBindings: bindings.rows,
+	});
+	const turn = adapter.transport.turn;
+	adapter.transport.turn = async (
+		where,
+		prompt,
+		turnSignal,
+		deadline,
+		still,
+	) => {
+		seen.turnStill = typeof still === 'function' && still();
+		return turn(where, prompt, turnSignal, deadline, still);
+	};
+	adapter.transport.say = async (where, text, _signal, extra) => {
+		seen.sayStill = extra?.still?.();
+		// 送件正在准备附件时主人关掉：之后再问就是 false（送件自己据此不送，见 test_port_heartbeat_chat.py）。
+		bindings.set(target.sessionId, false);
+		seen.afterOff = extra?.still?.();
+		calls.said.push({ where, text });
+		return undefined;
+	};
+	try {
+		assert.equal(await adapter.drainBeat(options), 'revoked');
+		assert.equal(seen.turnStill, true);
+		assert.equal(seen.sayStill, true);
+		assert.equal(seen.afterOff, false);
+		assert.equal(adapter.said(target).length, 0, '没送出就不记');
+	} finally {
+		cleanup();
+	}
+	// 桥接回报「交给宿主之前发现关掉」：模型没跑，素材也不算给过（下一拍还能用）。
+	const again = setup();
+	try {
+		const turn2 = again.adapter.transport.turn;
+		again.adapter.transport.turn = async () => ({ status: 'revoked' });
+		assert.equal(await again.adapter.drainBeat(again.options), 'revoked');
+		assert.equal(again.calls.said.length, 0);
+		again.adapter.transport.turn = turn2;
+		assert.equal(await again.adapter.drainBeat(again.options), 'discord-sent');
+	} finally {
+		again.cleanup();
+	}
+});
+
+test('#1 投递开关（审查第 4 轮 H1）：网页会话等便条的时候主人关掉：不发布', async () => {
+	const web = 'session-00000000-0000-4000-8000-000000000005';
+	const bindings = bindingsOf([{ sessionId: web, deliver: true }]);
+	const { adapter, options, cleanup } = setup({
+		targets: () => [],
+		deliverable: bindings.deliverable,
+		deliveryBindings: bindings.rows,
+	});
+	const session = { id: web, header: { agentPreset: 'whale-owner' } };
+	adapter.runtime.ctx = {
+		...adapter.runtime.ctx,
+		get: (name) =>
+			name === 'workspaceRegistry'
+				? { list: () => [{ sessionIds: [web] }], archivedSessionIds: [] }
+				: name === 'sessionPersistence'
+					? { stat: async () => ({ header: session.header }) }
+					: undefined,
+		sessions: { get: (id) => (id === web ? session : undefined) },
+	};
+	adapter.transport.sessionIsDiscord = () => false;
+	let models = 0;
+	const published = [];
+	adapter.model = async () => {
+		models++;
+		return { text: '冬天就是要吃火鍋', spoken: 'material' };
+	};
+	adapter.publishWeb = (where, text) => published.push({ where, text });
+	const note = gate();
+	const material = { id: 'note:web', text: '冬天吃什麼', kind: 'notepad' };
+	options.notepadMaterial = async (_key, used) =>
+		used(material) ? null : material;
+	options.markNotepad = () => note.wait();
+	try {
+		const beat = adapter.drainBeat(options);
+		await note.begun;
+		bindings.set(web, false);
+		note.release();
+		assert.equal(await beat, 'revoked');
+		assert.equal(models, 1, '模型已经跑完的那一次攔不住');
+		assert.equal(published.length, 0, '0 次发布');
+	} finally {
+		cleanup();
+	}
+});
+
+// ---- 审查第 4 轮 M1：名单整份先验过，重复或半坏就整份不投 ----
+
+test('#1 投递名单（审查第 4 轮 M1）：重复、半坏的列让整份不可信——0 次模型、0 则讯息，记一笔错误', async () => {
+	const cases = [
+		// 插件找第一笔（真），设定页／旧版指令看最后一笔（假）：以前会放行。
+		[
+			{ sessionId: GROUP_B.sessionId, deliver: true, observe: false },
+			{ sessionId: GROUP_B.sessionId, deliver: false, observe: false },
+		],
+		// 已命中的那笔后面接着一笔 null。
+		[{ sessionId: GROUP_B.sessionId, deliver: true, observe: false }, null],
+		// 别的会话那笔 deliver 是字串：整份都不信，连合格的那笔也不投。
+		[
+			{ sessionId: GROUP_B.sessionId, deliver: true, observe: false },
+			{ sessionId: DM.sessionId, deliver: 'true', observe: false },
+		],
+		[{ sessionId: GROUP_B.sessionId, deliver: true, observe: 'no' }],
+		[
+			{ sessionId: GROUP_B.sessionId, deliver: true, observe: false },
+			{ sessionId: 'session-x', deliver: false },
+		],
+	];
+	const errors = [];
+	const original = console.error;
+	console.error = (...args) => errors.push(args.join(' '));
+	try {
+		for (const rows of cases) {
+			const bindings = bindingsOf(rows);
+			bindings.data.bindings = rows;
+			const { adapter, calls, options, cleanup } = switching(bindings);
+			try {
+				assert.equal(
+					await adapter.drainBeat(options),
+					'bindings-invalid',
+					JSON.stringify(rows),
+				);
+				assert.equal(await adapter.drainBeat(options), 'bindings-invalid');
+				assert.equal(calls.turns.length, 0, '0 次模型');
+				assert.equal(calls.said.length, 0, '0 则讯息');
+				assert.equal(calls.publicAsked, 0, '不去拿素材');
+			} finally {
+				cleanup();
+			}
+		}
+	} finally {
+		console.error = original;
+	}
+	// 每个名单记一次（同样的问题不重复记）。
+	assert.equal(errors.length, cases.length);
+	assert.ok(errors.every((line) => line.includes('投递名单不可信')));
+});
+
+test('#1 投递名单（审查第 4 轮 M1）：拿到素材以后名单才变坏：不叫模型', async () => {
+	const rows = [
+		{ sessionId: GROUP_B.sessionId, deliver: true, observe: false },
+	];
+	const bindings = bindingsOf(rows);
+	const { adapter, calls, options, cleanup } = switching(bindings);
+	const ask = options.publicMaterial;
+	const original = console.error;
+	console.error = () => {};
+	options.publicMaterial = async (...args) => {
+		bindings.data.bindings.push({
+			...bindings.data.bindings[0],
+			deliver: false,
+		});
+		return ask(...args);
+	};
+	try {
+		assert.notEqual(await adapter.drainBeat(options), 'discord-sent');
+		assert.equal(calls.turns.length, 0);
+		assert.equal(calls.said.length, 0);
+	} finally {
+		console.error = original;
+		cleanup();
+	}
+});
+
+test('#1 投递名单（审查第 4 轮 M1）：合格的名单照常；规则跟 heartbeat_deliver.py 一样', () => {
+	assert.deepEqual(bindingsProblems([]), []);
+	assert.deepEqual(
+		bindingsProblems([
+			{
+				sessionId: GROUP_B.sessionId,
+				deliver: true,
+				observe: false,
+				addedAt: 'x',
+			},
+			{ sessionId: DM.sessionId, deliver: false, observe: true },
+			{ sessionId: target.sessionId, deliver: true },
+		]),
+		[],
+	);
+	assert.deepEqual(bindingsProblems({ bindings: [] }), ['名单不是清单']);
+	assert.deepEqual(
+		bindingsProblems([
+			[],
+			{ sessionId: 3, deliver: true },
+			{ sessionId: DM.sessionId, deliver: 1 },
+			{ sessionId: DM.sessionId, deliver: true },
+		]),
+		[
+			'第 1 笔不是物件',
+			'第 2 笔的 sessionId 不合格',
+			'第 3 笔的 deliver 不是 true/false',
+			`第 4 笔跟前面的会话重复：${DM.sessionId}`,
+		],
+	);
 });

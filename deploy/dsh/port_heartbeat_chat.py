@@ -97,14 +97,25 @@ SOCIAL_INDEX = [
 HEARTBEAT_TURN = """\t// #1 心跳：在这个频道的聊天会话里跑一轮（照原作者：素材放进她平常聊天的对话，由她决定说不说）。
 \t// 排在这个频道的对话后面（channelChains），同一时间这个频道只跑一轮；有人说话（signal）就取消心跳自己的那一轮
 \t// （awaitSocialTurn 只取消自己的，别人的回合不碰），群友不用等。只回传她这一轮的文字，送不送由心跳决定。
-\tasync heartbeatTurn(channelId, sessionId, prompt, signal, deadlineMs) {
+\t// still：心跳交来的「主人还勾着这个会话吗」。等完频道队伍、载入会话之后，把提示交给宿主之前各问一次；
+\t// 关掉了就不叫模型（审查第 4 轮 H1）。没交、出错、不是 true 一律当成关掉。
+\tasync heartbeatTurn(channelId, sessionId, prompt, signal, deadlineMs, still) {
+\t\tconst delivering = () => {
+\t\t\ttry {
+\t\t\t\treturn typeof still === "function" && still() === true;
+\t\t\t} catch {
+\t\t\t\treturn false;
+\t\t\t}
+\t\t};
 \t\tconst run = (this.channelChains.get(channelId) ?? Promise.resolve()).then(async () => {
 \t\t\tif (signal?.aborted) return { status: "yielded" };
+\t\t\tif (!delivering()) return { status: "revoked" };
 \t\t\tif (this.store.get(channelId) !== sessionId) return { status: "busy" };
 \t\t\t// 有人说话就不等会话载入（Codex 第 1 轮）。
 \t\t\tconst agent = await socialBounded(this.acquire(sessionId), signal);
 \t\t\tif (signal?.aborted) return { status: "yielded" };
 \t\t\tif (agent?.id !== sessionId || agent.status !== "idle") return { status: "busy" };
+\t\t\tif (!delivering()) return { status: "revoked" };
 \t\t\thistoryView.heartbeat.begin(agent.id, prompt.id, channelId);
 \t\t\ttry {
 \t\t\t\tsocialFollowup(agent, prompt);
@@ -141,12 +152,22 @@ TRANSPORT = """  send: (channelId, text, signal) => rest.createMessage(channelId
   // 送出后记进这个频道的纪录（插话判断看得到她刚说了什么）。
   message: (text) => bridge.userMessage([{ type: "text", text }],
     { kind: "heartbeat", plugin: "heartbeat", form: "snapshot", sections: [{ name: "heartbeat", text: "expression" }] }),
-  turn: (target, prompt, signal, deadlineMs) => (target.ownerId ? ownerBridge : bridge)
-    .heartbeatTurn(target.channelId, target.sessionId, prompt, signal, deadlineMs),
+  turn: (target, prompt, signal, deadlineMs, still) => (target.ownerId ? ownerBridge : bridge)
+    .heartbeatTurn(target.channelId, target.sessionId, prompt, signal, deadlineMs, still),
   // #1：她标了「回覆」而且接的是群聊素材时，replyTo 是那则讯息：用 Discord 的回覆掛在那则下面（严格参照，
   // 那则已经被删就整句不送、当成撤回；不通知对方：allowed_mentions 不解析任何提及、replied_user 关掉）。
-  say: async (target, text, signal, { replyTo } = {}) => {
+  // still：主人还勾着这个会话吗。准备完附件之后、每一个 POST 之前各问一次，关掉了就不送（审查第 4 轮 H1）；
+  // 没交、出错、不是 true 一律当成关掉。
+  say: async (target, text, signal, { replyTo, still } = {}) => {
+    const delivering = () => {
+      try {
+        return typeof still === "function" && still() === true;
+      } catch {
+        return false;
+      }
+    };
     if (target.ownerId) {
+      if (signal?.aborted || !delivering()) return undefined;
       const shown = redactSecrets(text);
       const sent = await rest.createMessage(target.channelId, shown, undefined, signal);
       participation.recordReply(target.channelId, shown, sent.id);
@@ -154,15 +175,16 @@ TRANSPORT = """  send: (channelId, text, signal) => rest.createMessage(channelId
     }
     const reference = /^\d{16,22}$/u.test(String(replyTo ?? "")) ? String(replyTo) : undefined;
     const prepared = await prepareGroupReply(text);
-    // 准备贴图的时候有人说话：不送（Codex 第 1 轮）。
-    if (signal?.aborted) return undefined;
+    // 准备贴图的时候有人说话或主人关掉：不送（Codex 第 1 轮、审查第 4 轮 H1）。
+    if (signal?.aborted || !delivering()) return undefined;
     let sent;
     if (prepared.text.trim()) sent = await rest.request("POST", `/channels/${target.channelId}/messages`, {
       content: prepared.text,
       allowed_mentions: { parse: [], replied_user: false },
       ...(reference ? { message_reference: { message_id: reference, channel_id: target.channelId, fail_if_not_exists: true } } : {}),
     }, undefined, signal);
-    if (prepared.files.length && !signal?.aborted) try {
+    // 送完文字、送附件之前再问一次（审查第 4 轮 H1）。
+    if (prepared.files.length && !signal?.aborted && delivering()) try {
       // 带图的也接上中止讯号（有讯号就只试一次、不因 429 重试）（Codex 第 2 轮）。只有贴图没有字时，回覆掛在贴图那则上。
       const withFiles = await rest.createMessageWithFiles.call(
         { request: (method, path, body, form) => rest.request(method, path, body, form, signal) },
@@ -205,9 +227,20 @@ HEARTBEAT_CHUNK = [
      "        gate: () => canSend(deps.guard, deps.policy, paths).ok,\n"
      "        reserve: () => confirmSend(deps.guard, deps.policy, paths, \"topic\", \"scoped-heartbeat\").ok,\n"
      "        // 只在主人勾了「投递」的会话开口（照原作者的预设：bindings.json 里有这个会话、deliver 是 true；每次都重读）。\n"
-     "        deliverable: (sessionId) => checkDeliverySession({ sessionId, guard: deps.guard, settingsDir: paths.settingsDir }).allowed === true\n"
+     "        deliverable: (sessionId) => checkDeliverySession({ sessionId, guard: deps.guard, settingsDir: paths.settingsDir }).allowed === true,\n"
+     "        // 名单整份交给 social runtime 先验过（审查第 4 轮 M1：重复或半坏的列就整份不投）。\n"
+     "        deliveryBindings: () => socialDeliveryBindings(deps.guard, paths.settingsDir)\n"
      "      });\n"),
+    # 模组层的小函式：beat() 里后面另有一个 const { loadBindings }（同一个区块、还没执行到），
+    # 在那里直接写 loadBindings 会碰到「初始化前不能用」而整个判成没勾；所以放在模组层，用档头 import 的那个。
+    ("function checkDeliverySession(input) {\n",
+     "function socialDeliveryBindings(guard, settingsDir) {\n"
+     "  return loadBindings(guard, settingsDir).bindings;\n"
+     "}\n"
+     "function checkDeliverySession(input) {\n"),
 ]
+# 档头 import 的 loadBindings（模组层，socialDeliveryBindings 用的就是它）。
+HEARTBEAT_IMPORT = "import {\n  loadBindings\n} from \"./chunk-77UYDI2A.js\";\n"
 
 CHANGED = sorted([*REPLACED, f"{SOCIAL}/index.mjs", f"{PLUGIN}/index.js", f"{HEARTBEAT}/chunk-ABFO4QII.js"])
 
@@ -250,6 +283,8 @@ def plan(old, repo):
         raise Mismatch("dsh-heartbeat/dist/chunk-ABFO4QII.js：已经移植过")
     if chunk.count("function checkDeliverySession(") != 1:
         raise Mismatch("dsh-heartbeat/dist/chunk-ABFO4QII.js：找不到插件自己的 checkDeliverySession")
+    if chunk.count(HEARTBEAT_IMPORT) != 1 or "function socialDeliveryBindings(" in chunk:
+        raise Mismatch("dsh-heartbeat/dist/chunk-ABFO4QII.js：档头找不到 loadBindings 的 import（或已经有 socialDeliveryBindings）")
     texts[f"{HEARTBEAT}/chunk-ABFO4QII.js"] = apply_pairs(chunk, HEARTBEAT_CHUNK,
                                                          "dsh-heartbeat/dist/chunk-ABFO4QII.js")
     return texts

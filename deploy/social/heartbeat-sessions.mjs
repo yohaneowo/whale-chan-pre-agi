@@ -13,7 +13,7 @@ import {
 import { join } from 'node:path';
 import process from 'node:process';
 
-const { AbortController, AbortSignal } = globalThis;
+const { AbortController, AbortSignal, console } = globalThis;
 
 const PROVIDER = 'opencode-go';
 const MODEL = 'deepseek-v4.1-flash';
@@ -225,6 +225,35 @@ export function heartbeatReplyTo(tag, materials) {
 		: undefined;
 }
 
+// 投递名单（心跳插件的 bindings.json）整份先验过才用（审查第 4 轮 M1）：每一列都要是物件、sessionId 合格、
+// deliver 是 true/false（observe 有的话也要是 true/false），同一个会话只能有一笔。插件自己找第一笔、
+// 设定页与 heartbeat_deliver.py 以前各取各的，重复或半坏的名单会被读成不同的状态；所以有任何一项不合格，
+// 整份当成不可信、一律不投（宁可不说）。heartbeat_deliver.py 的 bindings_problems 是同一套规则。
+export function bindingsProblems(rows) {
+	if (!Array.isArray(rows)) return ['名单不是清单'];
+	const problems = [];
+	const seen = new Set();
+	rows.forEach((row, index) => {
+		const n = index + 1;
+		if (!row || typeof row !== 'object' || Array.isArray(row)) {
+			problems.push(`第 ${n} 笔不是物件`);
+			return;
+		}
+		if (typeof row.sessionId !== 'string' || !sessionId.test(row.sessionId)) {
+			problems.push(`第 ${n} 笔的 sessionId 不合格`);
+			return;
+		}
+		if (typeof row.deliver !== 'boolean')
+			problems.push(`第 ${n} 笔的 deliver 不是 true/false`);
+		if ('observe' in row && typeof row.observe !== 'boolean')
+			problems.push(`第 ${n} 笔的 observe 不是 true/false`);
+		if (seen.has(row.sessionId))
+			problems.push(`第 ${n} 笔跟前面的会话重复：${row.sessionId}`);
+		seen.add(row.sessionId);
+	});
+	return problems;
+}
+
 export class HeartbeatSessions {
 	constructor(
 		runtime,
@@ -342,6 +371,43 @@ export class HeartbeatSessions {
 		} catch {
 			return false;
 		}
+	}
+
+	// 名单整份的问题（读不到、出错也算）；没有就是空阵列。
+	bindingsProblems(deliveryBindings) {
+		if (typeof deliveryBindings !== 'function')
+			return ['心跳插件没交名单（deliveryBindings）'];
+		try {
+			return bindingsProblems(deliveryBindings());
+		} catch {
+			return ['名单读不到'];
+		}
+	}
+
+	// 名单不可信时记一笔错误（同样的问题只记一次，改了再记），心跳一拍的结果另外记成 bindings-invalid。
+	warnBindings(problems) {
+		const key = problems.join('\n');
+		if (this.bindingsWarned === key) return;
+		this.bindingsWarned = key;
+		console.error(
+			'[heartbeat] 投递名单不可信，整份不投：' +
+				problems.slice(0, 5).join('；'),
+		);
+	}
+
+	// 一个会话能不能投：名单整份合格、这个会话那一笔 deliver 是 true，而且插件自己的 checkDeliverySession
+	// 也说可以（它另外挡封存的会话）。名单每次都重读（插件也是），所以改了不用重启。
+	deliveryCheck({ deliverable, deliveryBindings }) {
+		return (id) => {
+			if (typeof deliverable !== 'function') return false;
+			const problems = this.bindingsProblems(deliveryBindings);
+			if (problems.length) {
+				if (typeof deliveryBindings === 'function') this.warnBindings(problems);
+				return false;
+			}
+			const row = deliveryBindings().find((b) => b.sessionId === id);
+			return row?.deliver === true && deliverable(id) === true;
+		};
 	}
 
 	async targets(signal, deliverable) {
@@ -871,8 +937,18 @@ export class HeartbeatSessions {
 	}
 
 	async drainBeat(options) {
-		const { signal, gate, deliverable } = options;
+		const { signal, gate, deliveryBindings } = options;
 		if (this.active || !gate() || !this.available()) return 'gated';
+		// 名单整份不合格：这一拍什么都不做，记成 bindings-invalid（审查第 4 轮 M1）。
+		if (typeof deliveryBindings === 'function') {
+			const problems = this.bindingsProblems(deliveryBindings);
+			if (problems.length) {
+				this.warnBindings(problems);
+				return 'bindings-invalid';
+			}
+			this.bindingsWarned = undefined;
+		}
+		const deliverable = this.deliveryCheck(options);
 		const revision = this.revision;
 		const controller = new AbortController();
 		this.active = controller;
@@ -895,6 +971,11 @@ export class HeartbeatSessions {
 				// 跑到一半主人把这个会话关掉：不叫模型、不送。
 				this.delivers(deliverable, target) &&
 				gate();
+			// 只看「还勾着、没被取消」（审查第 4 轮 H1）：一路交给桥接与送件，等完便条、频道队伍、会话载入、
+			// 准备附件之后与每一次送出之前都再问一次；关掉就停，不叫模型、不送。占用名额（reserve）之后 gate()
+			// 会因为刚记的那次而不过，所以送出那一段只能问这个，不能问 stable()。
+			const delivering = () =>
+				!checked.aborted && this.delivers(deliverable, target);
 			if (target.channelId)
 				return await this.channelBeat(
 					target,
@@ -903,8 +984,16 @@ export class HeartbeatSessions {
 					stable,
 					revision,
 					options,
+					delivering,
 				);
-			return await this.webBeat(target, transport, checked, stable, options);
+			return await this.webBeat(
+				target,
+				transport,
+				checked,
+				stable,
+				options,
+				delivering,
+			);
 		} catch {
 			// 逾時或送達未明沿用已落盤的占用，不重送。
 			return 'failed';
@@ -1004,7 +1093,11 @@ export class HeartbeatSessions {
 		stable,
 		revision,
 		{ reserve, publicMaterial, notepadMaterial, markNotepad, report },
+		delivering,
 	) {
+		// 没交检查（旧的呼叫方式）一律当成没勾：宁可不说。
+		const still = () =>
+			typeof delivering === 'function' && delivering() === true;
 		const destination = await transport.destination(target, checked);
 		if (!stable() || !destination || !(await transport.exists(target)))
 			return 'revoked';
@@ -1041,6 +1134,9 @@ export class HeartbeatSessions {
 		const deliveryId = randomUUID();
 		if (materials.some((m) => m.kind === 'notepad'))
 			await markNotepad?.(this.scopeKey(target));
+		// 等便条的时候主人把这个会话关掉：不叫模型（审查第 4 轮 H1）。
+		if (!still()) return 'revoked';
+		if (!stable()) return 'busy';
 		// 每条素材只给一次（说不说都算给过）。
 		const claimAll = () => {
 			for (const material of materials) this.claim(target, material);
@@ -1048,7 +1144,14 @@ export class HeartbeatSessions {
 		let result;
 		this.turning = { sessionId: target.sessionId };
 		try {
-			result = await transport.turn(target, prompt, checked, TURN_DEADLINE_MS);
+			// 桥接等完频道队伍、载入会话之后，把提示交给宿主之前还会再问一次 still。
+			result = await transport.turn(
+				target,
+				prompt,
+				checked,
+				TURN_DEADLINE_MS,
+				still,
+			);
 		} finally {
 			this.turning = undefined;
 		}
@@ -1058,6 +1161,8 @@ export class HeartbeatSessions {
 			return 'yielded';
 		}
 		if (!result || result.status === 'busy') return 'busy';
+		// 桥接在交给宿主之前发现被关掉：模型没跑，素材没给出去。
+		if (result.status === 'revoked') return 'revoked';
 		if (result.reasonKind !== 'completed' || !result.text) {
 			claimAll();
 			return result.timedOut ? 'deadline' : 'silent';
@@ -1106,14 +1211,14 @@ export class HeartbeatSessions {
 		if (!stable() || !reserve()) return 'gated';
 		// 掛回覆：那则刚才已经跟其他素材一起核对过（还在、同频道、没被改、过得了隐私关卡）。
 		// 送的时候用严格参照（那则这时才被删，Discord 会拒绝，这句就不送、当成撤回），不通知对方。
-		const sent = await transport.say(
-			target,
-			said,
-			checked,
-			replyTo ? { replyTo } : undefined,
-		);
-		// 没真的送出去（贴图全被拿掉、准备时被取消）：不记进对话、不报帐（Codex 第 1 轮）。
-		if (!DISCORD_ID.test(String(sent?.id ?? ''))) return 'failed';
+		// 送件在准备完附件之后、每一个 POST 之前都再问 still（审查第 4 轮 H1）。
+		const sent = await transport.say(target, said, checked, {
+			...(replyTo ? { replyTo } : {}),
+			still,
+		});
+		// 没真的送出去（贴图全被拿掉、准备时被取消或被关掉）：不记进对话、不报帐（Codex 第 1 轮）。
+		if (!DISCORD_ID.test(String(sent?.id ?? '')))
+			return still() ? 'failed' : 'revoked';
 		// 回放只放 Discord 真的收到的字（只有贴图就没有字，不放）（Codex 第 2 轮）。
 		const shown = String(
 			typeof sent.content === 'string' ? sent.content : (sent.shown ?? said),
@@ -1151,7 +1256,10 @@ export class HeartbeatSessions {
 		checked,
 		stable,
 		{ reserve, publicMaterial, notepadMaterial, markNotepad, report },
+		delivering,
 	) {
+		const still = () =>
+			typeof delivering === 'function' && delivering() === true;
 		let session = this.runtime.ctx.sessions.get(target.sessionId);
 		if (!session && stable())
 			session = (await transport?.acquire(target.sessionId))?.session;
@@ -1199,6 +1307,8 @@ export class HeartbeatSessions {
 		if (!stable() || !this.claim(target, material) || !reserve())
 			return 'gated';
 		if (material.kind === 'notepad') await markNotepad?.(this.scopeKey(target));
+		// 等便条的时候主人把这个会话关掉：不发布（审查第 4 轮 H1）。
+		if (!still()) return 'revoked';
 		this.publishWeb(session, result);
 		await report?.(deliveryId, expression, material);
 		return 'web-sent';

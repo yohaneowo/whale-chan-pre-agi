@@ -11,7 +11,9 @@
 //   quiet-*（话题结束就沉默，只研究）：ended 刚聊完道晚安、hot 群里正热、cold 冷了很久只有公开素材、promised 有人刚答应她事情。
 //     SBX_PROMPT 可以换掉素材包的写法（比较现行与建议的写法；变体不进 release）。
 //   optin（只在主人勾了投递的会话开口）：心跳插件自己的计时器跑真的 orchestrator，读沙盒的 bindings.json；
-//     都没勾 → 只勾乙 → 再关掉，看在哪里叫模型、在哪里开口（要 SBX_HB_POLICY，见 heartbeat-sandbox-docker.sh）。
+//     都没勾 → 只勾乙 → 再关掉，看在哪里叫模型、在哪里开口（要 SBX_HB_POLICY，见 heartbeat-sandbox-docker.sh）；
+//     最后是同一拍中途关掉：等频道队伍时关（模型不该跑）、模型跑到一半关（跑完也不送；她自己选沉默就换一拍再试，最多 4 次）。
+//   optin-midway：只跑最后那两段中途关掉。
 import console from 'node:console';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -225,7 +227,7 @@ export function apply(ctx) {
 			);
 			const method = declaration(
 				indexText,
-				'async heartbeatTurn(channelId, sessionId, prompt, signal, deadlineMs) {',
+				'async heartbeatTurn(channelId, sessionId, prompt, signal, deadlineMs, still) {',
 			);
 			const env = {
 				historyView: hv,
@@ -342,15 +344,19 @@ export function apply(ctx) {
 				destination: async () => ({ guildId: GUILD, botId: BOT }),
 				exists: async () => true,
 				message: (text) => userMessage(text, HEARTBEAT_SOURCE),
-				turn: (target, prompt, signal, deadlineMs) =>
+				turn: (target, prompt, signal, deadlineMs, still) =>
 					bridge.heartbeatTurn(
 						target.channelId,
 						target.sessionId,
 						prompt,
 						signal,
 						deadlineMs,
+						still,
 					),
 				say: async (_target, text, _signal, options) => {
+					// 照正式的送件：送之前再问一次还勾着没有（审查第 4 轮 H1）。
+					if (typeof options?.still !== 'function' || options.still() !== true)
+						return undefined;
 					const id = nextId();
 					posted.push({ id, text, replyTo: options?.replyTo });
 					say(
@@ -444,6 +450,8 @@ export function apply(ctx) {
 							markNotepad: async () => {},
 							report: async () => {},
 						},
+						// 投递检查（审查第 4 轮 H1）：这些情境的频道当成勾着，只看有没有被取消。
+						stable,
 					);
 					const sent = posted.slice(before);
 					const replyTo = sent.find((row) => row.replyTo)?.replyTo;
@@ -806,7 +814,8 @@ export function apply(ctx) {
 			// → drainBeat → 选频道，读沙盒自己的 bindings.json。三个地方：甲、乙两个群聊频道和一个私讯。
 			// 先都不勾跑几拍（要 0 次模型、0 则讯息），再只勾乙跑几拍（只在乙开口），再把乙关掉跑几拍（又不开口）。
 			// 需要沙盒的心跳设定（SBX_HB_POLICY）：每 1 分钟一拍、不抖动、不冷却、上限放宽、不说话的时段避开现在。
-			if (want('optin')) {
+			// optin-midway：只跑「同一拍中途关掉」那两段（省掉前面三段）。
+			if (want('optin') || want('optin-midway')) {
 				const { readFileSync: readText, writeFileSync } =
 					await import('node:fs');
 				const settings = process.env.SBX_HB_DATA + '/settings/bindings.json';
@@ -829,8 +838,33 @@ export function apply(ctx) {
 				const placeOf = (target) =>
 					places.find((p) => p.sessionId === target.sessionId)?.name ?? '?';
 				const turns = [];
+				const modelRan = [];
 				const rounds = [];
 				const spoken = [];
+				// 同一拍中途关掉（审查第 4 轮 H1）：mode 是 queue 时，这一拍排进频道队伍前先塞一个停住的等待，
+				// 心跳在队伍里等的时候把名单写成空的再放行；mode 是 model 时，等模型开始跑才写成空的。
+				let mode;
+				const midway = async (target, run) => {
+					const current = mode;
+					mode = undefined;
+					if (!current) return run();
+					const place = places.find((p) => p.sessionId === target.sessionId);
+					if (current === 'queue') {
+						let release;
+						const held = new Promise((resolve) => (release = resolve));
+						bridge.channelChains.set(place.channelId, held);
+						const running = run();
+						await sleep(300);
+						writeFileSync(settings, JSON.stringify({ bindings: [] }, null, 2));
+						release();
+						return running;
+					}
+					const running = run();
+					for (let i = 0; i < 300 && place.agent.status === 'idle'; i++)
+						await sleep(100);
+					writeFileSync(settings, JSON.stringify({ bindings: [] }, null, 2));
+					return running;
+				};
 				const lines = [
 					'有人知道跨年煙火在哪裡看比較不擠嗎',
 					'今天下班路上看到一隻超胖的橘貓在睡覺',
@@ -871,14 +905,15 @@ export function apply(ctx) {
 						})),
 					quiet: () => false,
 					sessionIsDiscord: (id) => places.some((p) => p.sessionId === id),
-					turn: async (target, prompt, signal, deadlineMs) => {
+					turn: async (target, prompt, signal, deadlineMs, still) => {
 						turns.push(placeOf(target));
-						const result = await transport.turn(
-							target,
-							prompt,
-							signal,
-							deadlineMs,
+						const place = places.find((p) => p.sessionId === target.sessionId);
+						const before = lastSeq(place.agent);
+						const result = await midway(target, () =>
+							transport.turn(target, prompt, signal, deadlineMs, still),
 						);
+						// 会话里多了事件＝提示交给宿主、模型跑了；没多就是桥接在交出去之前停下。
+						modelRan.push(lastSeq(place.agent) > before);
 						// 她这一轮的原文与结束原因（看是她自己选沉默，还是这一轮没跑完）。
 						rounds.push({
 							where: placeOf(target),
@@ -928,18 +963,33 @@ export function apply(ctx) {
 						})),
 						beats: got.map((row) => row.result),
 						modelTurns: turns.slice(turnsFrom),
+						modelRan: modelRan.slice(turnsFrom),
 						rounds: rounds.slice(turnsFrom),
 						said: spoken.slice(spokenFrom),
 					});
+					return rounds.slice(turnsFrom);
 				};
 				const B = places[1];
-				await phase('none-checked', [], 4);
-				await phase(
-					'only-乙',
-					[{ sessionId: B.sessionId, deliver: true, observe: false }],
-					REPS,
-				);
-				await phase('乙-off-again', [], 3);
+				if (want('optin')) {
+					await phase('none-checked', [], 4);
+					await phase(
+						'only-乙',
+						[{ sessionId: B.sessionId, deliver: true, observe: false }],
+						REPS,
+					);
+					await phase('乙-off-again', [], 3);
+				}
+				// 同一拍中途关掉：等频道队伍的时候关（模型不该跑）、模型跑到一半关（模型跑完但不送）。
+				const on = [{ sessionId: B.sessionId, deliver: true, observe: false }];
+				mode = 'queue';
+				await phase('midway-queue', on, 1);
+				// 模型跑到一半关：她自己选沉默就验不到「想说却不送」，换一拍再试（最多 4 次），直到她真的写了要说的话。
+				for (let attempt = 0; attempt < 4; attempt++) {
+					mode = 'model';
+					const got = await phase('midway-model', on, 1);
+					const raw = String(got[0]?.raw ?? '').trim();
+					if (got[0]?.status === 'answered' && raw && raw !== '本輪沉默') break;
+				}
 			}
 			say('DONE');
 		} catch (error) {

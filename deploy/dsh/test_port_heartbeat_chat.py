@@ -43,8 +43,9 @@ def fake_release(root):
     join = lambda pairs: "\n// ----\n".join(old for old, _new in pairs) + "\n"
     write(root / ph.SOCIAL / "index.mjs", join(ph.SOCIAL_INDEX))
     write(root / ph.PLUGIN / "index.js", join(ph.PLUGIN_INDEX))
+    # 心跳插件的 chunk：档头 import 的 loadBindings、插件自己的 checkDeliverySession、scoped.beat 的接点。
     write(root / ph.HEARTBEAT / "chunk-ABFO4QII.js",
-          "function checkDeliverySession(input) {\n}\n// ----\n" + join(ph.HEARTBEAT_CHUNK))
+          ph.HEARTBEAT_IMPORT + "// ----\n" + join(ph.HEARTBEAT_CHUNK) + "}\n")
 
 
 def fake_freeze():
@@ -90,13 +91,19 @@ class PortHeartbeatChat(unittest.TestCase):
         plugin = (new / ph.PLUGIN / "index.js").read_text(encoding="utf-8")
         self.assertIn("async heartbeatTurn(", plugin)
         self.assertIn("historyView.heartbeat.begin(", plugin)
-        self.assertIn("say: async (target, text, signal, { replyTo } = {})", plugin)
+        self.assertIn("say: async (target, text, signal, { replyTo, still } = {})", plugin)
         self.assertIn("replied_user: false", plugin)
         self.assertIn("fail_if_not_exists: true", plugin)
         self.assertIn("said: (target) =>", plugin)
         chunk = (new / ph.HEARTBEAT / "chunk-ABFO4QII.js").read_text(encoding="utf-8")
         self.assertIn("deliverable: (sessionId) => checkDeliverySession({ sessionId, guard: deps.guard, "
-                      "settingsDir: paths.settingsDir }).allowed === true\n      });", chunk)
+                      "settingsDir: paths.settingsDir }).allowed === true,\n", chunk)
+        self.assertIn("deliveryBindings: () => socialDeliveryBindings(deps.guard, paths.settingsDir)\n      });",
+                      chunk)
+        # 名单从模组层的小函式读（审查第 4 轮 M1；beat() 里那个 const loadBindings 还在初始化前）。
+        self.assertIn("function socialDeliveryBindings(guard, settingsDir) {\n"
+                      "  return loadBindings(guard, settingsDir).bindings;\n}\nfunction checkDeliverySession(input) {\n",
+                      chunk)
         self.assertIn("\"scoped-heartbeat\").ok,\n", chunk)
         for rel, (source, _sha) in ph.REPLACED.items():
             self.assertEqual((new / rel).read_bytes(), (REPO / source).read_bytes(), rel)
@@ -109,6 +116,9 @@ class PortHeartbeatChat(unittest.TestCase):
             ph.stage(self.old, self.tmp / "new", REPO)
         path.write_text(original.replace("function checkDeliverySession(", "function checkOther("),
                         encoding="utf-8", newline="\n")
+        with self.assertRaises(ph.Mismatch):
+            ph.stage(self.old, self.tmp / "new", REPO)
+        path.write_text(original.replace(ph.HEARTBEAT_IMPORT, ""), encoding="utf-8", newline="\n")
         with self.assertRaises(ph.Mismatch):
             ph.stage(self.old, self.tmp / "new", REPO)
         self.assertFalse((self.tmp / "new").exists())
@@ -332,6 +342,118 @@ class Release(unittest.TestCase):
     def test_pinned_base_is_the_reviewed_release(self):
         self.assertTrue(ph.BASE_RELEASE.endswith("-lock1129b-l74a"))
         self.assertRegex(ph.BASE_MANIFEST_SHA256, r"^[0-9a-f]{64}$")
+
+
+# 审查第 4 轮 H1：桥接的 heartbeatTurn 与送件 say（就是移植进 release 的那几段文字）在每个等待之后都再问
+# 一次「还勾着吗」。把 HEARTBEAT_TURN、TRANSPORT 原文接上最少的替身，交给 node 跑：先让等待停住，写入关闭，
+# 再放行，逐笔看叫了几次模型（socialFollowup）、送了几个 POST。
+BRIDGE_HARNESS = r"""
+let allowed = true;
+const still = () => allowed;
+const CH = "1100000000000000001", SID = "session-00000000-0000-4000-8000-000000000001";
+const hold = () => { let release, started; const begun = new Promise((r) => (started = r));
+  const done = new Promise((r) => (release = r)); return { begun, release, wait: (v) => { started(); return done.then(() => v); } }; };
+let followups = 0;
+const historyView = { heartbeat: { begin() {}, end() {} } };
+const socialFollowup = () => { followups++; };
+const awaitSocialTurn = async () => ({ status: "answered" });
+const socialBounded = (promise) => promise;
+const socialPromptSeq = () => undefined;
+const extractSocialReply = () => ({});
+const idle = { id: SID, status: "idle", session: { events: [] } };
+class Bridge {
+  constructor(acquire) { this.channelChains = new Map(); this.store = { get: () => SID };
+    this.ctx = { get: () => undefined }; this.acquire = acquire; }
+__HEARTBEAT_TURN__
+}
+const posts = [];
+let postHold, prepareHold;
+const rest = {
+  request: async (method, path, body) => { posts.push(body?.files ? "files" : "text"); const h = postHold; postHold = undefined;
+    if (h) await h.wait(); return { id: "1100000000000000999" }; },
+  createMessage: async () => { posts.push("dm"); return { id: "1100000000000000998" }; },
+  createMessageWithFiles: async function (channelId, content, files, reference) {
+    return await this.request("POST", `/channels/${channelId}/messages`, { files }); },
+};
+const participation = { recordReply() {} };
+const redactSecrets = (text) => text;
+const prepareGroupReply = async (text) => { if (prepareHold) await prepareHold.wait();
+  return { text, files: [{ name: "sticker.png" }] }; };
+const bridge = {}, ownerBridge = {};
+const transport = {
+__TRANSPORT__
+const result = {};
+const run = async (name, body) => { allowed = true; followups = 0; posts.length = 0; postHold = prepareHold = undefined;
+  result[name] = await body(); };
+await run("queue", async () => {
+  const b = new Bridge(async () => idle); const queue = hold(); b.channelChains.set(CH, queue.wait());
+  const turn = b.heartbeatTurn(CH, SID, { id: "p" }, undefined, 1000, still);
+  await queue.begun; allowed = false; queue.release();
+  return { status: (await turn).status, followups };
+});
+await run("acquire", async () => {
+  const loading = hold(); const b = new Bridge(() => loading.wait(idle));
+  const turn = b.heartbeatTurn(CH, SID, { id: "p" }, undefined, 1000, still);
+  await loading.begun; allowed = false; loading.release();
+  return { status: (await turn).status, followups };
+});
+await run("turnOn", async () => {
+  const b = new Bridge(async () => idle);
+  await b.heartbeatTurn(CH, SID, { id: "p" }, undefined, 1000, still); return { followups };
+});
+await run("turnMissing", async () => {
+  const b = new Bridge(async () => idle);
+  const turn = await b.heartbeatTurn(CH, SID, { id: "p" }, undefined, 1000); return { status: turn.status, followups };
+});
+await run("prepare", async () => {
+  prepareHold = hold(); const h = prepareHold;
+  const say = transport.say({ channelId: CH, sessionId: SID }, "冬天吃火鍋", undefined, { still });
+  await h.begun; allowed = false; h.release(); return { sent: Boolean(await say), posts: [...posts] };
+});
+await run("betweenPosts", async () => {
+  postHold = hold(); const h = postHold;
+  const say = transport.say({ channelId: CH, sessionId: SID }, "冬天吃火鍋", undefined, { still });
+  await h.begun; allowed = false; h.release(); await say; return { posts: [...posts] };
+});
+await run("dmOff", async () => {
+  allowed = false;
+  const sent = await transport.say({ channelId: CH, sessionId: SID, ownerId: "1100000000000000031" }, "嗨", undefined, { still });
+  return { sent: Boolean(sent), posts: [...posts] };
+});
+await run("sayOn", async () => {
+  await transport.say({ channelId: CH, sessionId: SID }, "冬天吃火鍋", undefined, { still }); return { posts: [...posts] };
+});
+await run("sayMissing", async () => {
+  await transport.say({ channelId: CH, sessionId: SID }, "冬天吃火鍋", undefined, {}); return { posts: [...posts] };
+});
+console.log(JSON.stringify(result));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "要 node")
+class BridgeStillDelivering(unittest.TestCase):
+    def test_turning_off_mid_beat_stops_model_and_every_post(self):
+        marker = "\tasync commandNew(channelId, label) {\n"
+        self.assertTrue(ph.HEARTBEAT_TURN.endswith(marker))
+        source = (BRIDGE_HARNESS.replace("__HEARTBEAT_TURN__", ph.HEARTBEAT_TURN[: -len(marker)])
+                  .replace("__TRANSPORT__", ph.TRANSPORT.split("\n", 1)[1]))
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "bridge.mjs"
+            script.write_text(source, encoding="utf-8", newline="\n")
+            out = subprocess.run(["node", str(script)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        got = json.loads(out.stdout)
+        # 等频道队伍、等会话载入的时候关掉：不把提示交给宿主（0 次模型）。
+        self.assertEqual(got["queue"], {"status": "revoked", "followups": 0})
+        self.assertEqual(got["acquire"], {"status": "revoked", "followups": 0})
+        self.assertEqual(got["turnOn"], {"followups": 1})
+        self.assertEqual(got["turnMissing"], {"status": "revoked", "followups": 0})
+        # 准备附件的时候关掉：0 个 POST；送完文字、送附件之前关掉：只有已经送出的那个文字 POST。
+        self.assertEqual(got["prepare"], {"sent": False, "posts": []})
+        self.assertEqual(got["betweenPosts"], {"posts": ["text"]})
+        self.assertEqual(got["dmOff"], {"sent": False, "posts": []})
+        self.assertEqual(got["sayOn"], {"posts": ["text", "files"]})
+        self.assertEqual(got["sayMissing"], {"posts": []})
 
 
 if __name__ == "__main__":

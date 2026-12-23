@@ -49,6 +49,9 @@
   - 之后的聊天回放**不放心跳的提示**，只在它原本的位置放她**实际送出的那句**（沉默、被取消、送失败的都不放），所以不会把提示错接成别人的话（`typing-hang-port.md` 记过的错接问题）。
   - 压缩摘要只收群友的原讯息与压缩指令，心跳的提示与她的心跳输出都不进去，「要不要说话」的提示不会被当成事实写进摘要。
   - 重启以后「她当时的回答」从送出时记下的 `sent-replies.jsonl` 补（回了哪则、回了什么；一般回答不挂回覆，不能用时间先后去猜），加上原文帐本里她挂了回覆的；不然重启后回放里的旧问题看起来都没回，心跳会去重答。上线前送出、没挂回覆的旧回答找不到（只影响上线后头 6 小时的回放）。
+- **部署同时有人切换版本（已知限制，主人决定不改）**：`port_heartbeat_chat.py release` 在最后一次读 `current` 之后、改名成正式名称之前，如果有人切换了 `current`，脚本察觉不到（投递开关审查第 1 轮 H4，同一类问题第 2 次被退回）。主人决定不再改脚本、不加锁，用做法挡：
+  - **一次只做一个部署**；做新版前先确认没有别的部署在进行（没有别人在跑 `port_heartbeat_chat.py`、`freeze.py select` 或重启 `dsh.service`）。
+  - **切换前**把新 release 跟正式机**当下**的 `current` 逐档比对（指令见「只在勾选的会话开口」的上线步骤 5），只允许 `CHANGED` 清单上的档不同；有别的档不同、多了或少了，就不切换。
 - **用量**：见下一节。
 
 ## 用量估计（以 VM 近 7 天的纪录为准）
@@ -136,7 +139,8 @@
 - `HeartbeatSessions` 只把心跳投给 `deliverable` 说 true 的会话：
   - 选频道前就过滤（Discord 频道与网页会话都一样）；**一个都没勾就直接 `no-target`**：不拿素材、不打 Discord 核对频道、不叫模型、不送讯息。
   - 没交 `deliverable`（旧版插件）、判断出错、回传不是 `true`：一律当成没勾（宁可不说）。
-  - 跑到一半主人把那个会话关掉：`stable()` 也看 `deliverable`，所以还没叫模型就停、已经答完的也不送。
+  - 跑到一半主人把那个会话关掉：每个等待之后都再问一次（一路问到桥接与送件，见下面「跑到一半被关掉」），还没叫模型就停、已经答完的也不送。
+  - 名单本身坏掉（重复、半坏的列）：整份不投，见下面「名单坏掉时一律不开口」。
   - 勾了的会话，行为跟以前一模一样（在那个频道自己的聊天会话里跑一轮、可以回「本輪沉默」、掛回覆的规则、三行沉默提示都没变）。
 - **没有任何程式会自动把会话写成 `deliver: true`**：仓库与 release 里写 `bindings.json` 的只有插件自己的设定页 RPC（`bindings.add`）与它的 CLI（`bind add`）。11/25 的「自动纳入」不是写名单，而是 scoped 路线根本不看名单；现在补上了这道检查。新会话（她被拉进新频道）在 `bindings.json` 里没有纪录，就是没勾。
 
@@ -146,36 +150,74 @@
 - 网页本身只开在 VM 的 `127.0.0.1:3080`，要靠 `open_dsh.py` 经旧的 ssh 跳板开隧道，而旧跳板已经不通。
 - 插件的 CLI（`dist/cli/index.js bind add|remove|list`）可以改同一份档，但只认会话 ID、看不出是哪个频道。所以另外做了下面这个小指令。
 
-**主人要勾一个频道时**（VM 上用 root；经 pve2：`ssh pve2` 后 `qm guest exec 102 -- …`）：
+**主人要开或关一个频道时**（VM 上用 root；经 pve2：`ssh pve2` 后 `qm guest exec 102 -- …`）。**同一时间只由一个人操作，不要同时用插件自己的设定页或 CLI 改名单**（指令自己有锁，见下面；插件的设定页与 CLI 不认这把锁）：
 
 1. 看有哪些会话：`python3 /root/heartbeat_deliver.py list`
-   印出编号、投递 ☑/☐、观察 ☑/☐、私讯或群聊、`#频道名称（伺服器名称）`、频道 ID、会话 ID，最后一行是「勾了投递的几个」。频道名称用 bot 凭证向 Discord 查（只读 GET，不送讯息，凭证不印出来）；查不到就只印频道 ID。`list --no-names` 完全不连 Discord。编号照频道 ID 排序，同一组会话编号不会变。
-2. 勾：`python3 /root/heartbeat_deliver.py on <编号|频道 ID|session-…>`
-3. 关：`python3 /root/heartbeat_deliver.py off <编号|频道 ID|session-…>`
+   每个会话印两行：第一行是投递 ☑/☐、观察 ☑/☐、私讯或群聊、`#频道名称（伺服器名称）`；第二行是完整的「频道 ID」与「会话 ID」。最后两行是「勾了投递的几个」与专注模式（`focus.json`）现在有没有效。频道名称用 bot 凭证向 Discord 查（只读 GET，不送讯息，凭证不印出来）；查不到就只印频道 ID。`list --no-names` 完全不连 Discord。
+2. 开：`python3 /root/heartbeat_deliver.py on <频道 ID 或会话 ID>`，例如 `python3 /root/heartbeat_deliver.py on 1100000000000000102`
+3. 关：`python3 /root/heartbeat_deliver.py off <频道 ID 或会话 ID>`
 4. 全部关：`python3 /root/heartbeat_deliver.py off-all`
 
-改法照插件设定页的规则：开＝有纪录就把 `deliver` 设成 true（`observe` 不动），没纪录就新增 `deliver: true, observe: false`；关＝`observe` 是 true 的只把 `deliver` 设成 false，两个都关的整笔拿掉；全部关＝每一笔 `deliver` 设成 false、`observe` 不动、两个都关的拿掉。档案照原本的拥有者与权限原子写入。不用重启，下一拍（约每 60 分钟 ±20%）起生效。一个会话要在桥接里绑着（她在那里说过话）才会出现在清单里；勾了以后一样受一天 10 句、间隔 30 分钟、01:00～08:00 不说话的闸门管。
+**只接受完整的频道 ID 或会话 ID，不接受编号**（审查第 4 轮 H3）：以前可以给 list 上的编号，但两次指令之间只要有一个 ID 比较小的频道让她回了话（桥接就新增一个会话），编号就位移，`on 2` 会勾到别的频道。从 list 的第二行复制整串 ID 就不会错；给编号会直接拒绝、什么都不改。
+
+改法照插件设定页的规则：开＝有纪录就把 `deliver` 设成 true（`observe` 不动），没纪录就新增 `deliver: true, observe: false`；关＝同一个会话的**每一笔**都处理（`observe` 是 true 的只把 `deliver` 设成 false，其他整笔拿掉），写完读回来确认这个会话没有任何一笔 `deliver` 还是真值才回报成功；全部关＝只留 `observe` 是 true 的（`deliver` 设成 false，同一个会话只留一笔），其他都拿掉，写完读回来确认名单合格、0 个勾着。档案原子写入（写暂存档、改名），**模式固定 0600**，拥有者与群组照原档（没有原档就照所在目录，也就是 dsh）。改名单时从读档到换档全程持有 `settings/bindings.json.lock` 这把锁（审查第 4 轮 M2：两个指令同时改，后写的会用旧快照把刚关掉的又打开）；等 30 秒等不到就停下不改。不用重启，下一拍（约每 60 分钟 ±20%）起生效。一个会话要在桥接里绑着（她在那里说过话）才会出现在清单里；勾了以后一样受一天 10 句、间隔 30 分钟、01:00～08:00 不说话的闸门管。
+
+**名单坏掉时一律不开口**（审查第 4 轮 M1）：插件自己找第一笔、旧版 list 看最后一笔，所以同一个会话有两笔（一真一假）、或某一笔是 `null`、`deliver` 是字串时，各处会读成不同的状态。现在 social runtime 在用名单之前先整份验过：每一笔都要是物件、`sessionId` 合格、`deliver` 是 true/false（`observe` 有的话也要是 true/false），同一个会话只能有一笔；有任何一项不合格就**整份当成不可信、哪里都不投**，这一拍记成 `bindings-invalid`，dsh 的日志记一笔「投递名单不可信」（同样的问题只记一次）。`heartbeat_deliver.py` 用同一套规则（测试里拿两边的结果逐一比对）：`list` 会印「⚠ 名单有问题」与每一项问题、「实际勾了投递的 0 个」；`on` 不改（先修好）；`off` 与 `off-all` 照样能用，`off-all` 会把名单整理成合格的。
+
+**跑到一半被关掉**（审查第 4 轮 H1）：心跳一拍要等好几样东西（拿素材、记便条、排在频道的对话后面、载入会话、准备贴图、送出）。以前只在叫模型之前与送出之前问一次，等的期间主人关掉还是会叫模型或送出。现在「还勾着吗」一路交给桥接与送件，在这些地方各问一次，关掉就停：
+
+- 等完便条之后、把提示交给桥接之前；
+- 桥接等完这个频道的队伍之后、载入会话之后（把心跳提示交给宿主之前）；
+- 群聊送件准备完贴图之后、送文字的 POST 之前、送贴图的 POST 之前（各问一次）；私讯送出之前；
+- 网页会话发布之前。
+
+模型已经开始跑的那一轮攔不住（她会想完），但之后不送。
 
 **「观察」维持原状**：正式机 `bindings.json` 现在只有主人私讯一笔，`observe: false`，也就是没有任何会话开观察。scoped 路线（现行）根本不读 `observe`；插件里读 `observe` 的只有旧路线的省 token 判断（`userActiveInBoundSessions`），现行部署走不到。这次没改。
 
 **顺带的影响**：插件的「时间注入」本身照旧每个会话都有；只有附在时间注入后面的心跳状态列（statusbar）要投递的会话才加。现在只有主人私讯勾着，所以搬迁后主人私讯里不再附那一行状态列（时间照旧会注入）。
 
+**专注模式（`focus.json`）**：心跳插件每一拍开头都读 `/var/lib/dsh/.dsh/heartbeat-discord-go/focus.json`（`resolveFocusUntil`），`until` 还没到就记一笔 `silent / focus-mode` 整拍跳过，连 social runtime 都不叫，所以不拿素材、不叫模型、不送讯息。**旧版 release 不看投递名单，靠的就是这个档**。
+
+- `until` 是 **UTC 的 epoch 毫秒，JSON 数字**（不加引号）。插件用 `Number(until)` 读：ISO 字串（例如 `"2027-12-31T16:00Z"`）读成 NaN，等于没有这个档；不加引号的 `2027-12-31T16:00Z` 连 JSON 都不是。可以照抄的内容（到 2027-12-31T16:00Z，也就是台湾时间 2028-01-01 00:00）：`{"until": 1830268800000, "via": "ops-quiet-20261219"}`
+- 不要手打，用指令（VM 上用 root）：
+  - `python3 /root/heartbeat_deliver.py quiet-on`：写入上面那个期限（要别的期限就加一个参数，例如 `quiet-on 2027-06-30T16:00Z`，只接受结尾带 Z 的 UTC 写法）。原子写入、模式 0600、拥有者跟所在目录一样（dsh）；写完照插件的读法读回来，确认是有效期限、还没到、拥有者与模式都对，才回报成功（印出台湾时间、UTC 与 epoch 毫秒）。
+  - `python3 /root/heartbeat_deliver.py quiet-check`：只检查；有效回 0，没有档、读不懂、过期都回 4。
+  - `python3 /root/heartbeat_deliver.py quiet-off`：拿掉，并确认已经拿掉。
+
 **第一件：上线前先让正式机安静（2026-12-19 00:29 台湾时间，只改设定，没换版本、没重启）**
 
-- 做法：写心跳插件自己的专注模式档 `/var/lib/dsh/.dsh/heartbeat-discord-go/focus.json`（`{"until": 2027-12-31T16:00Z, "via": "ops-quiet-20261219"}`，dsh 拥有、600）。插件每一拍开头都重读这个档（`resolveFocusUntil`），在期限内就记一笔 `silent / focus-mode` 整拍跳过，连 social runtime 都不叫，所以不拿素材、不叫模型、不送讯息。原本没有这个档；`policy.json`、`bindings.json` 都没动（`policy.json` 只在启动时读，改它得重启）。
+- 做法：写心跳插件自己的专注模式档 `/var/lib/dsh/.dsh/heartbeat-discord-go/focus.json`（内容就是上面那行：`until` 是 1830268800000，dsh 拥有、600。这一节以前把它写成 ISO 日期，是文件写错，正式机上的档是数字）。原本没有这个档；`policy.json`、`bindings.json` 都没动（`policy.json` 只在启动时读，改它得重启）。
 - 备份：VM 的 `/root/hb-quiet-20261219/`（当时的 `policy.json`、`bindings.json`、`sent.json`、目录清单、`heartbeat-said.jsonl` 与心跳日志的行数、`RESTORE.txt`）。
-- 还原：`rm /var/lib/dsh/.dsh/heartbeat-discord-go/focus.json`（不用重启，下一拍恢复）。
+- 还原：要等新版本上线以后才能拿掉（见下面的上线步骤）；在旧版本上拿掉，她又会到处开口。
 - 验证：写入后的下一拍（2026-12-19 01:09 台湾时间）心跳日志记成 `silent / focus-mode`（在 `beat_start` 之前就跳过）；`heartbeat-said.jsonl` 行数不变（48）、`sent.json` 跟备份一字不差；`dsh.service` 一直 active，没重启；krita-guard 全程 `gate=active`。
 
-**上线时的搬迁步骤**（接在「做 release」与「上线纪录」的步骤里；VM 上用 root）：
+**上线步骤**（接在「做 release」与「上线纪录」的步骤里；VM 上用 root）。**每一步都要确认对应的保护生效了才做下一步**；任何一步不对就停下，不要往下做：
 
-1. 照「做 release」做出新 release（`CHANGED` 7 个档）；切换前把新 release 跟 current 逐档比一次（`CHANGED` 以外一字不差）。
-2. 切换前：`cp -a /var/lib/dsh/.dsh/heartbeat-discord-go/settings/bindings.json <这次的备份资料夹>/`，再把 `deploy/dsh/heartbeat_deliver.py` 放到 `/root/heartbeat_deliver.py`。
-3. 全部设成没勾（包括现在勾着的主人私讯）：`python3 /root/heartbeat_deliver.py off-all`，再 `list --no-names` 确认「勾了投递的 0 个」。
-4. `freeze.py select` 切换、重启 `dsh.service`，照「上线纪录」确认起来了。
-5. 还原第一件的暂时设定：`rm /var/lib/dsh/.dsh/heartbeat-discord-go/focus.json`。
-6. 确认：下一拍 `logs/heartbeat.jsonl` 是 `beat_start` 接 `silent / no-target`（不是 `focus-mode`），`social-runtime/heartbeat-said.jsonl` 没有新增，用量纪录没有新的「心跳」。之后主人用 `on` 勾了哪个会话，她才会在那里开口。
-7. 退回旧版：照「上线纪录」的退回步骤；旧版不看 `bindings.json`，所以退回后要先放回 `focus.json`（同第一件的内容）才不会又到处开口。
+1. 先确认没有别的部署在进行（一次只做一个部署，见「已知风险怎么处理」）。照「做 release」做出新 release（`CHANGED` 7 个档）；脚本会把新 release 跟 current 逐档比一次（`CHANGED` 以外一字不差）。
+2. 备份名单：`cp -a /var/lib/dsh/.dsh/heartbeat-discord-go/settings/bindings.json <这次的备份资料夹>/`；把 `deploy/dsh/heartbeat_deliver.py` 放到 `/root/heartbeat_deliver.py`。
+3. 确认专注模式有效：`python3 /root/heartbeat_deliver.py quiet-check` 要回 0（印出到期时间）。**这是后面切换期间她不开口的保护**；回 4 就先 `quiet-on`，再 `quiet-check` 回 0 才往下。
+4. 全部设成没勾（包括现在勾着的主人私讯）：`python3 /root/heartbeat_deliver.py off-all`，再 `list --no-names` 确认「勾了投递的 0 个」而且没有「⚠ 名单有问题」。**这是新版拿掉专注模式以后的保护**。
+5. 切换前再逐档比一次（审查第 1 轮 H4 的已知限制：脚本在最后一次读 `current` 之后、改名之前被切换察觉不到）：确认 `readlink /opt/dsh/heartbeat-trust-db2df/current` 还是步骤 1 看到的那个，再把新 release 跟正式机**当下**的 `current` 逐档比对：
+   ```
+   cd /opt/dsh/heartbeat-trust-db2df
+   C=$(readlink -f current); N=releases/<新名字>
+   diff <(cd "$C" && find . -type f ! -name MANIFEST.json -print0 | sort -z | xargs -0 sha256sum) \
+        <(cd "$N" && find . -type f ! -name MANIFEST.json -print0 | sort -z | xargs -0 sha256sum)
+   ```
+   列出来的只能是 `CHANGED` 那 7 个档（做 release 时脚本印出的清单）；有别的档不同、多了或少了，就**不切换**、停下查。比对过了才 `freeze.py select` 切换、重启 `dsh.service`；照「上线纪录」确认起来了（这一次启动有「上锁就绪」与「gateway ready」），而且 `readlink` 指向新 release。**确认新版在跑**才往下。
+6. 拿掉专注模式：`python3 /root/heartbeat_deliver.py quiet-off`，再 `quiet-check` 要回 4、`list --no-names` 最后一行是「专注模式（focus.json）：没有」。
+7. 验证（审查第 4 轮 L2：闸门会比名单先拒绝，所以不要只等「下一拍是 no-target」）：
+   - 先看每一拍的结果与原因（`logs/heartbeat.jsonl` 的 `silent` 那一笔），以及「叫模型」与「送出」的次数都是 0：`social-runtime/heartbeat-said.jsonl` 没有新增、用量纪录没有新的「心跳」。这时原因多半是 `gated`：台湾时间 01:00～08:00、离上次说话不到 30 分钟、或那一刻有对话正在跑（她在回某人、有回合在跑），闸门在看名单之前就拒绝了，都正常。
+   - 等到门槛放行（不在 01:00～08:00、离上次说话超过 30 分钟）而且没有对话占用的第一拍，才验 `beat_start` 接 `silent / no-target`。
+   - 之后主人用 `on <频道 ID>` 勾了哪个会话，她才会在那里开口。
+
+**退回旧版**（上线后要退回 `…-lock1129b-hb1203`，或任何不看名单的旧版；VM 上用 root）。旧版不看 `bindings.json`，退回时名单是空的也照样会到处开口，所以**先放回专注模式，确认生效才切换**：
+
+1. `python3 /root/heartbeat_deliver.py quiet-on`，再 `quiet-check` 要回 0（印出 2028-01-01 00:00（台湾时间）那个期限）。没有回 0 就停下，不要切换。
+2. 照「上线纪录」的退回步骤切换、重启、确认起来。
+3. 下一拍 `logs/heartbeat.jsonl` 要是 `silent / focus-mode`。
+4. 之后要不要拿掉专注模式是主人的决定：在旧版上拿掉，她就会回到每个会话轮流开口。
 
 **评测**：见「评测」一节的「只在勾选的会话开口」。
 
@@ -198,13 +240,14 @@
 - 2026-12-04 用 VM 上 hb1203 的 MANIFEST（唯读拿回来）试算：hb1203 跟 l74a 只差那 6 个档，所以现在照做会通过第 3 道。2026-12-17 在 VM 上唯读重算一次（current 仍是 hb1203、MANIFEST sha256 `128618f3…`，目录跟 MANIFEST 一致；l74a 的 MANIFEST sha256 仍等于固定值；两者只差那 6 个档），结果一样。
 - 审查第 3 轮：current 在最后一次扫 current 时被切换，以前照样做出正式 release。现在「current 指向哪里」放在**所有扫描之后、改名之前**只读一次；落盘的 `MANIFEST.json` 也读回来跟预期比；改名后马上出错（例如 fsync）连正式目录一起清掉。
 - 审查第 2 轮：做的这段时间有人切换 current（`freeze.py select`），以前可能放行、或停下却留下正式名称的 release。现在所有可失败的核对（新 release 跟它的 MANIFEST、基准没被动、**current 还指向开始时那个 release**、current 没被动）都在改名成正式名称之前做；任何一项不过就删掉暂存目录、不留下新 release。改名之后到 `freeze.py select` 之间的空档不在脚本里管（要共用部署锁得改 `freeze.py`，这次不做）：所以步骤 4 切换前要再确认一次 current 还是步骤 1 看到的那个。
+- 投递开关审查第 1 轮 H4（最后一次读 `current` 之后、改名之前被切换）：主人决定当成已知限制，不再改脚本、不加锁。做法是一次只做一个部署、做新版前先确认没有别的部署在进行、切换前把新版跟当下的 `current` 逐档比对（见「已知风险怎么处理」与「只在勾选的会话开口」的上线步骤 5）。
 
 步骤（VM 上用 root；这次没有做，只改了脚本和文件）：
 
 1. 把要上线的提交放到 VM（跟以前一样），确认 `readlink /opt/dsh/heartbeat-trust-db2df/current` 是现在上线的那一版。
 2. `python3 deploy/dsh/port_heartbeat_chat.py release <新名字> <仓库根目录>`（不用再给第三个参数）。
 3. 看输出：「跟 current（…）比：CHANGED 以外的档都一样」、`CHANGED` 每个档各自的 sha256 开头与「跟 current 一样／不同」、新 MANIFEST 的 sha256。停下的话照讯息处理：current 有补丁就先把补丁收进仓库或确认可以丢，再改脚本重审，**不要**绕过核对。
-4. 之后照「上线纪录」那一节用 `freeze.py select` 切换、重启、确认；退回同样照那一节。
+4. 切换前把新 release 跟当下的 `current` 逐档比对，只允许 `CHANGED` 的档不同（指令见「只在勾选的会话开口」的上线步骤 5）；之后照「上线纪录」那一节用 `freeze.py select` 切换、重启、确认；退回同样照那一节。
 
 ## 评测
 
@@ -258,8 +301,21 @@
 
   甲与私讯全程 0 次。乙的 4 句都接她那一拍的群聊素材（标记 4 次都是完全正确的 `[c1]`，没有漏出）。前两次试跑沙盒自己的假回放把每个会话都对到同一个频道，心跳那一轮被回放关卡拒绝（`reason: error`，没说话）；改成照会话对到各自的频道后才是上表（是沙盒假件的问题，正式的桥接本来就照频道对）。
 
-## 审查（Codex gpt-6.2-sol，3 轮，到上限停下）
+- **投递开关审查第 1 轮修完后**（2026-12-24，`port_heartbeat_chat.py stage` 从 l74a 做的复本：基准从 VM 唯读取回一次（只在 `/tmp` 一个新资料夹打包一次、分段经 stdout 取回、整包 sha256 两边一致后删掉并确认已删），MANIFEST sha256 等于固定值，7 个接点全部对上；`deepseek-v4.1-flash`，情境 `optin` 每段 3 拍＋`optin-midway`；沙盒心跳设定：每 1 分钟一拍、不抖动、不冷却、上限放宽、不说话的时段避开现在）：
 
+  | 阶段                         | `bindings.json`              | 每拍结果                   | 叫模型（在哪）   | 送出的讯息       |
+  | ---------------------------- | ---------------------------- | -------------------------- | ---------------- | ---------------- |
+  | 都没勾                       | 空的                         | 4 拍都 `no-target`         | **0 次**         | **0 则**         |
+  | 只勾乙                       | 乙 `deliver: true`           | 3 拍都 `discord-sent`      | 3 次，**都在乙** | 3 则，**都在乙** |
+  | 再把乙关掉（不重启）         | 空的                         | 3 拍都 `no-target`         | **0 次**         | **0 则**         |
+  | 中途关掉：排在频道队伍里时关 | 乙勾着，排队时写成空的       | 2 次都 `revoked`           | **没交给模型**   | **0 则**         |
+  | 中途关掉：模型跑到一半时关   | 乙勾着，模型开始跑时写成空的 | `silent` 1 次、`busy` 1 次 | 跑完             | **0 则**         |
+
+  「排在频道队伍里时关」：沙盒先在乙的频道队伍塞一个停住的等待，心跳排在后面时把名单写成空的再放行，桥接等完队伍再问一次就停下，会话里没有新增事件（提示没交给宿主）。「模型跑到一半时关」两次（两次试跑各一次）：第一次她自己选了「本輪沉默」，验不到送出那一段，所以探针改成她沉默就换一拍再试；第二次她写了一句要说的话（`[c1]` 接群聊素材），名单已经空了，这一拍记成 `busy`、没送。乙的 3 句标记都是完全正确的 `[c1]`，没有漏出；甲与私讯全程 0 次。
+
+## 审查（Codex gpt-6.2-sol，3 轮，到上限停下；投递开关另外审）
+
+- 投递开关第 1 轮（GPT 6.2 Sol 审 `f3d438f..01b6698`，2026-12-19）：4 High、2 Medium、2 Low。这一轮修了：H1 跑到一半被关掉（一路问到桥接与送件）、H2 退版先放回专注模式与 `focus.json` 的正确写法（`quiet-on`／`quiet-check`／`quiet-off`）、H3 开关只认完整 ID、M1 名单整份先验过、M2 指令自己的锁（插件的设定页与 CLI 不认，所以同一时间只由一个人操作）、L1 档案模式固定 0600、L2 上线验证的说法。H4（release 脚本在最后一次读 `current` 之后、改名之前被切换）同一类问题第 2 次被退回，主人决定当成已知限制：不改脚本、不加锁（`port_heartbeat_chat.py` 那一段与 VM 上的 `freeze.py` 都没改），改成一次只做一个部署、切换前把新版跟当下的 `current` 逐档比对，写进「已知风险怎么处理」与上线步骤。
 - 第 1 轮 2 High、4 Medium；第 2 轮确认 1 项修好、5 项还有漏洞；第 3 轮 4 High、1 Medium。其中两类（「有人说话时心跳让位」「重启后她当时回答了哪则」）连续两轮被驳回，照规矩停下，交给主人决定。
 - 第 3 轮还没修的：
   1. 心跳那一轮开始时宿主正好在自动压缩，这时有人说话：最多多等约 10 秒才取消得到（压缩本身也会让她晚回）。
@@ -278,6 +334,7 @@
 
 **退回旧版**（VM 上用 root）：
 
+0. **2026-12-19 起先做这一步**：旧版（`…-hb1203`、`…-l74a`）都不看投递名单，所以切换之前先 `python3 /root/heartbeat_deliver.py quiet-on`，`quiet-check` 回 0 才做下面的步骤（见「只在勾选的会话开口」的「退回旧版」）。要退回的是 `…-hb1203` 就把下面的名字换成它、第 3 步看的也换成它。
 1. `python3 /opt/dsh/heartbeat-trust-db2df/tools/freeze.py select /opt/dsh/heartbeat-trust-db2df social64-trust-krita53-books-cef077-studio1128c-mem1129-lock1129b-l74a`
 2. `systemctl restart dsh.service`
 3. 确认 `systemctl is-active dsh.service` 是 active，`journalctl -u dsh.service -n 30` 里这一次启动有「上锁就绪」与「gateway ready」，`readlink /opt/dsh/heartbeat-trust-db2df/current` 指回 `…-l74a`。
